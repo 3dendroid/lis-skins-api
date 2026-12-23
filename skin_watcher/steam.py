@@ -5,31 +5,30 @@ so this may need a fix whenever Steam changes the page.
 """
 
 import json
-import re
 import threading
 import time
 import urllib.parse
-from datetime import datetime, date, timedelta, timezone
+from datetime import datetime, date, timezone
 
 from .api import ApiError, fetch
 from .models import Sale
 from .weighted import weighted_median
 
 PAGE = "https://steamcommunity.com/market/listings/730/"
-OVERVIEW = "https://steamcommunity.com/market/priceoverview/"
-RATE_SKIN = "AK-47 | Redline (Field-Tested)"  # sold every hour, so it always has a price
-DAYS = 90
+RATES = "https://open.er-api.com/v6/latest/USD"  # free, updated daily, no key
+RATES_SECONDS = 24 * 60 * 60
 FRESH_SECONDS = 6 * 60 * 60
 MAX_AGE_SECONDS = 3 * 24 * 60 * 60
 RETRY_SECONDS = 10 * 60
 USD = 1
-
-
-def parse_money(text: str) -> float:
-    """Number from a price in any Steam format: "$1,130.62", "1.130,62€", "1 251,74₴"."""
-    number = re.search(r"\d[\d.,\s]*", text)[0]
-    whole, cents = re.fullmatch(r"(.*?)(?:[.,](\d{2}))?[.,\s]*", number, re.DOTALL).groups()
-    return float(re.sub(r"\D", "", whole) + "." + (cents or "0"))
+# Steam's own currency numbers.
+CURRENCIES = {
+    2: "GBP", 3: "EUR", 4: "CHF", 5: "RUB", 6: "PLN", 7: "BRL", 8: "JPY", 9: "NOK", 10: "IDR",
+    11: "MYR", 12: "PHP", 13: "SGD", 14: "THB", 15: "VND", 16: "KRW", 17: "TRY", 18: "UAH",
+    19: "MXN", 20: "CAD", 21: "AUD", 22: "NZD", 23: "CNY", 24: "INR", 25: "CLP", 26: "PEN",
+    27: "COP", 28: "ZAR", 29: "HKD", 30: "TWD", 31: "SAR", 32: "AED", 34: "ARS", 35: "ILS",
+    37: "KZT", 38: "KWD", 39: "QAR", 40: "CRC", 41: "UYU", 42: "BGN", 44: "CZK", 45: "DKK",
+    46: "SEK", 47: "HUF", 48: "RON"}
 
 
 def parse_page(text: str, name: str) -> tuple[int, list[tuple[float, float, int]]]:
@@ -52,12 +51,11 @@ def parse_page(text: str, name: str) -> tuple[int, list[tuple[float, float, int]
         raise ApiError("Steam: непонятный ответ") from None
 
 
-def by_day(points: list[tuple[float, float, int]], first: date) -> list[Sale]:
+def by_day(points: list[tuple[float, float, int]]) -> list[Sale]:
     days: dict[date, list[tuple[float, int]]] = {}
     for moment, price, count in points:
         day = datetime.fromtimestamp(moment, timezone.utc).date()
-        if day >= first:
-            days.setdefault(day, []).append((price, count))
+        days.setdefault(day, []).append((price, count))
     return [Sale(day, round(weighted_median(values), 2), sum(c for _, c in values))
             for day, values in sorted(days.items())]
 
@@ -70,7 +68,8 @@ class Steam:
         self._quiet_until = 0.0
         self._failed: dict[str, tuple[float, str]] = {}
         self._reason = ""
-        self._rates: dict[int, tuple[float, float]] = {}
+        self._rates: dict[str, float] = {}
+        self._rates_until = 0.0
         self._lock = threading.Lock()
 
     def sales(self, name: str) -> list[Sale]:
@@ -102,30 +101,27 @@ class Steam:
         except ApiError as error:
             self._failed[name] = (now + FRESH_SECONDS, str(error))
             raise
-        today = datetime.fromtimestamp(now, timezone.utc).date()
-        rate = self._dollars_per_unit(currency, now)
-        points = [(moment, price * rate, count) for moment, price, count in points]
-        sales = by_day(points, today - timedelta(days=DAYS))
+        try:
+            rate = self._units_per_dollar(currency, now)
+        except ApiError as error:
+            self._quiet_until, self._reason = now + RETRY_SECONDS, str(error)
+            raise
+        points = [(moment, price / rate, count) for moment, price, count in points]
+        sales = by_day(points)
         self._store.save_steam_sales(name, now, sales)
         return sales
 
-    def _dollars_per_unit(self, currency: int, now: float) -> float:
-        """Steam picks the page currency by country, so compare one skin in both currencies.
+    def _units_per_dollar(self, currency: int, now: float) -> float:
+        """Steam picks the page currency by country.
 
         Today's rate is used for the whole history, which is close enough for a chart.
         """
         if currency == USD:
             return 1.0
-        loaded_at, rate = self._rates.get(currency, (0.0, 0.0))
-        if now - loaded_at >= FRESH_SECONDS:
-            try:
-                rate = self._price_in(USD) / self._price_in(currency)
-            except (ApiError, KeyError, TypeError, ValueError, ZeroDivisionError):
-                raise ApiError("Steam: не удалось узнать курс доллара") from None
-            self._rates[currency] = (now, rate)
-        return rate
-
-    def _price_in(self, currency: int) -> float:
-        body = fetch("Steam", OVERVIEW, headers={}, params={
-            "appid": 730, "currency": currency, "market_hash_name": RATE_SKIN}).json()
-        return parse_money(body["median_price"])
+        try:
+            if now >= self._rates_until:
+                self._rates = fetch("Курс валют", RATES, headers={}).json()["rates"]
+                self._rates_until = now + RATES_SECONDS
+            return self._rates[CURRENCIES[currency]]
+        except (ApiError, KeyError, TypeError, ValueError):
+            raise ApiError("Steam: не удалось узнать курс доллара") from None

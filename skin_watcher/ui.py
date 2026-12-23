@@ -16,7 +16,7 @@ from .api import AuthError, market_url
 from .checker import CheckResult, WatchResult, next_interval
 from .images import image_url
 from .models import Offer, Quote, Sale, Watch
-from .price_chart import DAYS, PriceChart
+from .price_chart import PERIODS, PriceChart
 from .scoring import steam_price
 from .search import find
 
@@ -39,6 +39,8 @@ QListWidget::item:selected { background: #2f3542; color: #ffffff; }
 QPushButton { background: #2f3542; border: none; border-radius: 6px; padding: 7px 14px; }
 QPushButton:hover { background: #3b4354; }
 QPushButton:disabled { color: #6b7280; }
+QPushButton#period { padding: 3px 10px; }
+QPushButton#period:checked { background: #2f7d5b; }
 QPushButton#primary { background: #2f7d5b; }
 QPushButton#primary:hover { background: #38946c; }
 QScrollArea { border: none; }
@@ -365,8 +367,18 @@ class MainWindow(QMainWindow):
         row.addWidget(self.follow)
         self.chart = PriceChart()
         self.chart.setFixedHeight(210)
+        periods = QHBoxLayout()
+        periods.addStretch()
+        for text, days in PERIODS.items():
+            button = QPushButton(text, objectName="period")
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setChecked(days == self.chart.days)
+            button.clicked.connect(lambda _, days=days: self.chart.set_period(days))
+            periods.addWidget(button)
         layout = QVBoxLayout(self._skin_card)
         layout.addLayout(row)
+        layout.addLayout(periods)
         layout.addWidget(self.chart)
         return self._skin_card
 
@@ -510,18 +522,21 @@ class MainWindow(QMainWindow):
         if self._skin is None:
             return
         watch, today = self._selected(), date.today()
-        first = today - timedelta(days=DAYS)
-        lows = dict(self._store.lows(watch, first) if watch
-                    else self._store.market_lows(self._skin, first))
+        lows = dict(self._store.lows(watch, date.min) if watch
+                    else self._store.market_lows(self._skin, date.min))
         if self._quote and not (watch and watch.max_float is not None):
             lows[today] = min(self._quote.price, lows.get(today, self._quote.price))
 
         limited = watch and watch.max_float is not None
         self._skin_title.setText(self._skin + (
             f" (LIS-SKINS на графике с float до {watch.max_float:g})" if limited else ""))
-        recent = steam_price(self._sales, today)
-        last = recent or (self._sales[-1].price if self._sales else None)
-        self._skin_steam.setText(f"Steam, последние продажи ${last:.2f}" if last else "")
+        recent, steam = steam_price(self._sales, today), ""
+        if recent:
+            steam = f"Steam, последние продажи ${recent:.2f}"
+        elif self._sales:
+            last = self._sales[-1]
+            steam = f"Steam, последняя продажа {last.day:%d.%m.%Y} за ${last.price:.2f}"
+        self._skin_steam.setText(steam)
         for widget in (self._skin_steam, self._skin_note):
             widget.setVisible(bool(widget.text()))
         self.follow.setVisible(watch is None)
