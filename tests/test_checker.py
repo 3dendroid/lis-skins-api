@@ -63,7 +63,7 @@ def test_lowest_matching_price_is_recorded(store):
     lis = FakeLis({"A": [lot(20, 0.3), lot(24, 0.1), lot(26, 0.1)]})
     result = Checker(store, lis, FakeSkinport(), FakeSteam()).run(TODAY)
     assert lis.asked == [("A", 0.2)]
-    assert store.daily_minima(watch.id, TODAY + timedelta(days=1)) == [24]
+    assert store.daily_minima(watch, TODAY + timedelta(days=1)) == [24]
     assert result.results[0].lowest.price == 24
     assert result.results[0].offers == []
 

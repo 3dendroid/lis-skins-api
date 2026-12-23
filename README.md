@@ -21,12 +21,13 @@ Watches the skins you choose and notifies you when a listing is cheaper than the
 1. Open the latest successful run on the **Actions** tab, download the `SkinWatcher` artifact and unzip it into its own folder, for example in Documents.
 2. Start `SkinWatcher.exe`. Windows may warn about an unknown publisher because the file is not signed.
 3. Open "Настройки" and paste the API token from your LIS-SKINS profile.
-4. Press "Добавить", pick a skin and set the highest price, float and discount.
+4. Type part of a skin name in the search box ("fire serpent minimal") to see its LIS-SKINS price and chart.
+5. Press "Следить" to be notified about good offers, and set the highest price, discount and float.
 
 Closing the window leaves the app in the tray; quit from the tray menu.
 
 - **Market price:** the lowest of the Skinport minimum, the usual LIS-SKINS price and recent Steam sales. With a float limit, only LIS-SKINS listings within that limit are compared.
-- **Price chart:** select a skin to see 90 days of Steam sales and the lowest LIS-SKINS price of each day the app was running. Steam prices are read from its market pages, not an official API, so they may stop working when Steam changes them.
+- **Price chart:** 90 days of Steam sales and the lowest LIS-SKINS price of each day the app was running. LIS-SKINS does not publish past prices, so the app records those of all skins itself (about 30 MB). Steam prices are read from its market pages, not an official API, so they may stop working when Steam changes them. Other currencies are converted to dollars at today's rate.
 - **"предварительно":** fewer than 7 days of price history so far. History grows only while the app runs.
 - **Doppler:** phases are not told apart, so their discounts can be misleading.
 - **Your data:** `.env` next to the app holds your token in plain text. Do not share the folder.

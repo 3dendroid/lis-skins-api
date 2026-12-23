@@ -10,14 +10,15 @@ from PySide6.QtCore import QLockFile, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from skin_watcher.api import LisSkins, Skinport
+from skin_watcher.api import ApiError, LisSkins, PriceList, Skinport
 from skin_watcher.checker import Checker, CheckResult
-from skin_watcher.models import Offer, Sale
+from skin_watcher.models import Offer, Quote, Sale
 from skin_watcher.steam import Steam
 from skin_watcher.storage import Store
 from skin_watcher.ui import MainWindow, apply_theme, format_discount, open_listing
 
 TOKEN_KEY = "LIS_SKINS_API_TOKEN"
+WEARS = ("(Factory New)", "(Minimal Wear)", "(Field-Tested)", "(Well-Worn)", "(Battle-Scarred)")
 
 
 def app_dir() -> Path:
@@ -41,6 +42,7 @@ class Services:
         self._env = folder / ".env"
         self._store = store
         self._skinport = Skinport()
+        self._prices = PriceList()
         self._steam = Steam(store)
         values = dotenv_values(self._env) if self._env.exists() else {}
         self.token = values.get(TOKEN_KEY) or ""
@@ -49,11 +51,33 @@ class Services:
         return bool(self.token)
 
     def names(self) -> list[str]:
-        return self._skinport.names()
+        """Skins on sale at LIS-SKINS, and those that only Skinport knows."""
+        names, error = set(), None
+        for load in (self._prices.quotes, self._skinport.names):
+            try:
+                names.update(load())
+            except ApiError as problem:
+                error = problem
+        if not names and error:
+            raise error
+        return sorted(names)
+
+    def quote(self, name: str) -> Quote | None:
+        return self._prices.quotes().get(name)
 
     def check(self) -> CheckResult:
+        self._record_market()
         checker = Checker(self._store, LisSkins(self.token), self._skinport, self._steam)
         return checker.run(date.today())
+
+    def _record_market(self) -> None:
+        try:
+            quotes = self._prices.quotes()
+        except ApiError:
+            return  # only the chart loses a point, and the next check tries again
+        skins = {name: quote.price for name, quote in quotes.items()
+                 if name.startswith("★") or name.endswith(WEARS)}
+        self._store.record_market(date.today(), skins)
 
     def steam_sales(self, name: str) -> list[Sale]:
         return self._steam.sales(name)

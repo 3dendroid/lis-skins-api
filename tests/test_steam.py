@@ -6,7 +6,7 @@ import requests
 
 from skin_watcher import api
 from skin_watcher.api import ApiError
-from skin_watcher.steam import Sale, Steam, parse_page
+from skin_watcher.steam import Sale, Steam, parse_money, parse_page
 from skin_watcher.storage import Store
 
 NAME = "★ StatTrak™ Bayonet | Night (Field-Tested)"
@@ -34,6 +34,9 @@ class Response:
     def __init__(self, text="", status=200):
         self.text, self.status_code, self.headers = text, status, {}
 
+    def json(self):
+        return json.loads(self.text)
+
 
 @pytest.fixture
 def server(monkeypatch):
@@ -41,7 +44,12 @@ def server(monkeypatch):
         reply = Response(page([point(1, 30)]))
         calls = 0
 
+        money = {1: "$27.73", 3: "25,92€"}
+
         def get(self, url, **kwargs):
+            if "priceoverview" in url:
+                price = self.money.get(kwargs["params"]["currency"])
+                return Response(json.dumps({"success": True, "median_price": price}))
             self.calls += 1
             if isinstance(self.reply, Exception):
                 raise self.reply
@@ -62,15 +70,32 @@ def steam(tmp_path, now):
     return Steam(Store(tmp_path / "t.db"), clock=lambda: now[0])
 
 
-def test_page_gives_prices_of_the_asked_skin_only():
-    assert parse_page(page([point(0, 30, 2)]), NAME) == [(NOW, 30, 2)]
+def test_page_gives_currency_and_prices_of_the_asked_skin_only():
+    assert parse_page(page([point(0, 30, 2)], currency=3), NAME) == (3, [(NOW, 30, 2)])
 
 
-def test_page_without_the_skin_or_in_other_currency_is_refused():
+def test_page_without_the_skin_is_refused():
     with pytest.raises(ApiError):
         parse_page("<html></html>", NAME)
-    with pytest.raises(ApiError, match="не в долларах"):
-        parse_page(page([], currency=3), NAME)
+
+
+@pytest.mark.parametrize("text, value", [
+    ("$27.73", 27.73), ("$1,130.62", 1130.62), ("25,92€", 25.92), ("1.130,62€", 1130.62),
+    ("2287,38 руб.", 2287.38), ("1 251,74₴", 1251.74), ("12\xa0850,74₸", 12850.74),
+    ("13 473₸", 13473), ("¥ 4,321", 4321), ("25,--€", 25)])
+def test_money_in_any_format(text, value):
+    assert parse_money(text) == value
+
+
+def test_prices_in_another_currency_are_converted_to_dollars(server, steam):
+    server.reply = Response(page([point(0, 25.92)], currency=3))
+    assert steam.sales(NAME) == [Sale(date(2026, 12, 23), 27.73, 1)]
+
+
+def test_unknown_exchange_rate_is_an_error_not_a_wrong_price(server, steam):
+    server.reply = Response(page([point(0, 25.92)], currency=5))
+    with pytest.raises(ApiError, match="курс"):
+        steam.sales(NAME)
 
 
 def test_sales_are_grouped_by_day_and_limited_to_ninety_days(server, steam):

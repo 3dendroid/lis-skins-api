@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from .models import Sale, Watch
 
 HISTORY_DAYS = 14
+MARKET_DAYS = 90
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS watches (
@@ -18,6 +19,10 @@ CREATE TABLE IF NOT EXISTS history (
     watch_id INTEGER NOT NULL, day TEXT NOT NULL, price REAL NOT NULL,
     PRIMARY KEY (watch_id, day));
 CREATE TABLE IF NOT EXISTS notified (listing_id INTEGER PRIMARY KEY, price REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS skins (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS market (
+    skin_id INTEGER NOT NULL, day INTEGER NOT NULL, price REAL NOT NULL,
+    PRIMARY KEY (skin_id, day)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS steam (
     name TEXT PRIMARY KEY, loaded_at REAL NOT NULL, sales TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -79,19 +84,37 @@ class Store:
             "ON CONFLICT (watch_id, day) DO UPDATE SET price = min(price, excluded.price)",
             (watch.id, day.isoformat(), price, watch.id, watch.name, watch.max_float))
 
-    def daily_minima(self, watch_id: int, today: date) -> list[float]:
-        first = today - timedelta(days=HISTORY_DAYS)
-        rows = self._read(
-            "SELECT price FROM history WHERE watch_id = ? AND day >= ? AND day < ?",
-            (watch_id, first.isoformat(), today.isoformat()))
-        return [price for (price,) in rows]
+    def record_market(self, day: date, prices: dict[str, float]) -> None:
+        """Lowest prices of all skins, so that a skin has a history before it is watched."""
+        with closing(self._connect()) as db, db:
+            db.executemany("INSERT OR IGNORE INTO skins (name) VALUES (?)",
+                           [(name,) for name in prices])
+            db.executemany(
+                "INSERT INTO market SELECT id, ?, ? FROM skins WHERE name = ? "
+                "ON CONFLICT (skin_id, day) DO UPDATE SET price = min(price, excluded.price)",
+                [(day.toordinal(), price, name) for name, price in prices.items()])
+            db.execute("DELETE FROM market WHERE day < ?", (day.toordinal() - MARKET_DAYS,))
 
-    def lows(self, watch_id: int, first: date) -> list[tuple[date, float]]:
-        """Lowest price of each recorded day, today included."""
+    def market_lows(self, name: str, first: date) -> list[tuple[date, float]]:
         rows = self._read(
-            "SELECT day, price FROM history WHERE watch_id = ? AND day >= ? ORDER BY day",
-            (watch_id, first.isoformat()))
-        return [(date.fromisoformat(day), price) for day, price in rows]
+            "SELECT day, price FROM market JOIN skins ON skins.id = skin_id "
+            "WHERE name = ? AND day >= ? ORDER BY day", (name, first.toordinal()))
+        return [(date.fromordinal(day), price) for day, price in rows]
+
+    def lows(self, watch: Watch, first: date) -> list[tuple[date, float]]:
+        """Lowest matching price of each recorded day, today included."""
+        # Market prices cover all floats, so they do not suit a watch with a float limit.
+        lows = dict(self.market_lows(watch.name, first)) if watch.max_float is None else {}
+        for day, price in self._read(
+                "SELECT day, price FROM history WHERE watch_id = ? AND day >= ?",
+                (watch.id, first.isoformat())):
+            day = date.fromisoformat(day)
+            lows[day] = min(price, lows.get(day, price))
+        return sorted(lows.items())
+
+    def daily_minima(self, watch: Watch, today: date) -> list[float]:
+        first = today - timedelta(days=HISTORY_DAYS)
+        return [price for day, price in self.lows(watch, first) if day < today]
 
     def steam_sales(self, name: str) -> tuple[float, list[Sale]] | None:
         rows = self._read("SELECT loaded_at, sales FROM steam WHERE name = ?", (name,))

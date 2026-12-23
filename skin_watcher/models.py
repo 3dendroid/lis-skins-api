@@ -21,6 +21,13 @@ class Listing:
 
 
 @dataclass(frozen=True)
+class Quote:
+    """Lowest price of a skin on LIS-SKINS and the number of listings."""
+    price: float
+    count: int
+
+
+@dataclass(frozen=True)
 class Sale:
     """Steam sales of one day."""
     day: date

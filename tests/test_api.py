@@ -2,7 +2,8 @@ import pytest
 import requests
 
 from skin_watcher import api
-from skin_watcher.api import ApiError, AuthError, LisSkins, RateLimited, Skinport, market_url
+from skin_watcher.api import (
+    ApiError, AuthError, LisSkins, PriceList, Quote, RateLimited, Skinport, market_url)
 
 TOKEN = "secret-token"
 
@@ -167,3 +168,28 @@ def test_skinport_refusal_does_not_blame_the_token(server):
     with pytest.raises(ApiError) as error:
         Skinport().min_price("K")
     assert "токен" not in str(error.value)
+
+
+def listed(name, price, count):
+    return {"name": name, "price": price, "count": count}
+
+
+def test_price_list_has_price_and_count_of_every_skin(server):
+    server.reply = Response([listed("A", 980.2, 130), listed("B", None, 0)])
+    prices = PriceList()
+    assert prices.quotes() == {"A": Quote(980.2, 130)}
+    assert server.calls[0][0] == "https://lis-skins.com/market_export_json/csgo.json"
+
+
+def test_price_list_is_refreshed_every_five_minutes(server):
+    now = [1000.0]
+    server.reply = Response([listed("A", 1, 1)])
+    prices = PriceList(clock=lambda: now[0])
+    prices.quotes()
+    now[0] += 299
+    prices.quotes()
+    assert len(server.calls) == 1
+    now[0] += 2
+    server.reply = Response({}, 500)
+    with pytest.raises(ApiError):
+        prices.quotes()

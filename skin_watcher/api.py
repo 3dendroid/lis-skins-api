@@ -6,12 +6,14 @@ import urllib.parse
 
 import requests
 
-from .models import Listing
+from .models import Listing, Quote
 
 LIS_SKINS = "https://api.lis-skins.com/v1"
+PRICE_LIST = "https://lis-skins.com/market_export_json/csgo.json"
 SKINPORT = "https://api.skinport.com/v1/items"
 TIMEOUT = 15
 CACHE_SECONDS = 30 * 60
+LIST_CACHE_SECONDS = 5 * 60
 RETRY_SECONDS = 60
 MAX_AGE_SECONDS = 2 * 60 * 60
 
@@ -78,6 +80,28 @@ def _listing(item: dict) -> Listing:
     raw_float = item.get("item_float")
     return Listing(item["id"], item["name"], float(item["price"]),
                    None if raw_float is None else float(raw_float), item.get("unlock_at"))
+
+
+class PriceList:
+    """Lowest LIS-SKINS price of every skin on sale, from one public file."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._quotes: dict[str, Quote] = {}
+        self._expires: float | None = None
+        self._lock = threading.Lock()
+
+    def quotes(self) -> dict[str, Quote]:
+        with self._lock:
+            if self._expires is None or self._clock() >= self._expires:
+                body = _get("LIS-SKINS", PRICE_LIST, headers={"Accept": "application/json"})
+                try:
+                    self._quotes = {x["name"]: Quote(float(x["price"]), x["count"])
+                                    for x in body if x["price"] is not None}
+                except (KeyError, TypeError, ValueError):
+                    raise ApiError("LIS-SKINS: непонятный ответ") from None
+                self._expires = self._clock() + LIST_CACHE_SECONDS
+            return self._quotes
 
 
 class Skinport:
