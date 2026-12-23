@@ -8,7 +8,7 @@ import json
 import threading
 import time
 import urllib.parse
-from datetime import datetime, date, timedelta, timezone
+from datetime import datetime, date, timezone
 
 from .api import ApiError, fetch
 from .models import Sale
@@ -17,7 +17,6 @@ from .weighted import weighted_median
 PAGE = "https://steamcommunity.com/market/listings/730/"
 RATES = "https://open.er-api.com/v6/latest/USD"  # free, updated daily, no key
 RATES_SECONDS = 24 * 60 * 60
-DAYS = 90
 FRESH_SECONDS = 6 * 60 * 60
 MAX_AGE_SECONDS = 3 * 24 * 60 * 60
 RETRY_SECONDS = 10 * 60
@@ -52,12 +51,11 @@ def parse_page(text: str, name: str) -> tuple[int, list[tuple[float, float, int]
         raise ApiError("Steam: непонятный ответ") from None
 
 
-def by_day(points: list[tuple[float, float, int]], first: date) -> list[Sale]:
+def by_day(points: list[tuple[float, float, int]]) -> list[Sale]:
     days: dict[date, list[tuple[float, int]]] = {}
     for moment, price, count in points:
         day = datetime.fromtimestamp(moment, timezone.utc).date()
-        if day >= first:
-            days.setdefault(day, []).append((price, count))
+        days.setdefault(day, []).append((price, count))
     return [Sale(day, round(weighted_median(values), 2), sum(c for _, c in values))
             for day, values in sorted(days.items())]
 
@@ -103,14 +101,13 @@ class Steam:
         except ApiError as error:
             self._failed[name] = (now + FRESH_SECONDS, str(error))
             raise
-        today = datetime.fromtimestamp(now, timezone.utc).date()
         try:
             rate = self._units_per_dollar(currency, now)
         except ApiError as error:
             self._quiet_until, self._reason = now + RETRY_SECONDS, str(error)
             raise
         points = [(moment, price / rate, count) for moment, price, count in points]
-        sales = by_day(points, today - timedelta(days=DAYS))
+        sales = by_day(points)
         self._store.save_steam_sales(name, now, sales)
         return sales
 

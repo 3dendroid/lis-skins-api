@@ -104,9 +104,10 @@ def test_missing_exchange_rate_does_not_load_the_page_again(server, steam, curre
     assert server.calls == 1
 
 
-def test_sales_are_grouped_by_day_and_limited_to_ninety_days(server, steam):
+def test_sales_are_grouped_by_day_for_the_whole_history(server, steam):
     server.reply = Response(page([point(100, 5), point(1, 30, 1), point(1.01, 40, 3), point(0, 50)]))
-    assert steam.sales(NAME) == [Sale(date(2026, 12, 22), 40, 4), Sale(date(2026, 12, 23), 50, 1)]
+    assert steam.sales(NAME) == [Sale(date(2026, 9, 14), 5, 1),
+                                 Sale(date(2026, 12, 22), 40, 4), Sale(date(2026, 12, 23), 50, 1)]
 
 
 def test_sales_are_downloaded_every_six_hours(server, steam, now):

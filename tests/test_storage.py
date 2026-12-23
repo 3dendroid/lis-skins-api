@@ -109,7 +109,7 @@ def test_market_prices_do_not_mix_with_a_float_limit(store):
     assert store.lows(watch, TODAY) == []
 
 
-def test_market_prices_are_kept_for_ninety_days(store):
-    store.record_market(TODAY - timedelta(days=91), {"AK": 1})
+def test_market_prices_are_kept_for_half_a_year(store):
+    store.record_market(TODAY - timedelta(days=181), {"AK": 1})
     store.record_market(TODAY, {"AK": 2})
     assert store.market_lows("AK", TODAY - timedelta(days=400)) == [(TODAY, 2)]

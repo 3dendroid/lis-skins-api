@@ -509,3 +509,42 @@ def test_chart_without_a_limit(app):
     chart.show_prices([Sale(date.today(), 40, 3)], [], None, date.today())
     chart.resize(600, 240)
     assert not chart.grab().isNull()
+
+
+def test_periods_of_the_chart(setup):
+    window, _, services, runner, _ = setup
+    today = date.today()
+    ages = (3000, 150, 0)
+    services.steam_sales = lambda name: [Sale(today - timedelta(days=a), 40, 1) for a in ages]
+    window.show_skin(OTHER)
+    runner.finish()
+    shown = {"3 месяца": 1, "Полгода": 2, "Всё время": 3}
+    assert len(window.chart.sales) == 1
+    for text, count in reversed(shown.items()):
+        next(b for b in window.findChildren(QPushButton) if b.text() == text).click()
+        assert len(window.chart.sales) == count
+    window.chart.set_period(None)
+    window.show_skin(NAME)
+    assert window.chart.days is None
+
+
+def test_long_period_is_drawn_by_week(app):
+    monday, today = date(2026, 12, 14), date(2026, 12, 23)
+    chart = PriceChart()
+    chart.set_period(None)
+    chart.show_prices([Sale(date(2020, 1, 6), 9, 1), Sale(monday, 10, 1),
+                       Sale(date(2026, 12, 20), 30, 5)],
+                      [(monday, 8), (date(2026, 12, 15), 7)], None, today)
+    assert chart.sales == [Sale(date(2020, 1, 6), 9, 1), Sale(monday, 30, 6)]
+    assert chart.lows == [(monday, 7)]
+    assert chart.tooltip(monday)[0] == "неделя с 14.12.2026"
+    chart.resize(600, 240)
+    assert not chart.grab().isNull()
+
+
+def test_old_last_sale_is_shown_with_its_date(setup):
+    window, _, services, runner, _ = setup
+    services.steam_sales = lambda name: [Sale(date(2020, 1, 6), 9, 1)]
+    window.show_skin(OTHER)
+    runner.finish()
+    assert "Steam, последняя продажа 06.01.2020 за $9.00" in text(window)

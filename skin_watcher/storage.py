@@ -9,7 +9,7 @@ from datetime import date, timedelta
 from .models import Sale, Watch
 
 HISTORY_DAYS = 14
-MARKET_DAYS = 90
+MARKET_DAYS = 180
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS watches (
@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS skins (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNI
 CREATE TABLE IF NOT EXISTS market (
     skin_id INTEGER NOT NULL, day INTEGER NOT NULL, price REAL NOT NULL,
     PRIMARY KEY (skin_id, day)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS steam (
+DROP TABLE IF EXISTS steam;  -- a cache with the last 90 days only
+CREATE TABLE IF NOT EXISTS steam_history (
     name TEXT PRIMARY KEY, loaded_at REAL NOT NULL, sales TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
@@ -117,7 +118,7 @@ class Store:
         return [price for day, price in self.lows(watch, first) if day < today]
 
     def steam_sales(self, name: str) -> tuple[float, list[Sale]] | None:
-        rows = self._read("SELECT loaded_at, sales FROM steam WHERE name = ?", (name,))
+        rows = self._read("SELECT loaded_at, sales FROM steam_history WHERE name = ?", (name,))
         if not rows:
             return None
         loaded_at, sales = rows[0]
@@ -125,7 +126,7 @@ class Store:
 
     def save_steam_sales(self, name: str, loaded_at: float, sales: list[Sale]) -> None:
         data = json.dumps([(s.day.isoformat(), s.price, s.count) for s in sales])
-        self._write("INSERT OR REPLACE INTO steam VALUES (?, ?, ?)", (name, loaded_at, data))
+        self._write("INSERT OR REPLACE INTO steam_history VALUES (?, ?, ?)", (name, loaded_at, data))
 
     def claim_notifications(self, listings: list[tuple[int, float]]) -> list[bool]:
         """For each (listing id, price): True if not announced yet, or cheaper than it was."""

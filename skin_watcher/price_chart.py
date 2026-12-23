@@ -8,8 +8,11 @@ from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from .models import Sale
+from .weighted import weighted_median
 
-DAYS = 90
+PERIODS = {"3 месяца": 90, "Полгода": 180, "Всё время": None}
+MAX_DAILY = 365  # longer periods are drawn by week, years of days merge into a solid band
+MAX_DOTS = 31
 STEAM, LIS = QColor("#3987e5"), QColor("#d95926")
 SURFACE, GRID = QColor("#20232a"), QColor("#343945")
 TEXT, MUTED = QColor("#e6e8ec"), QColor("#9aa1ad")
@@ -21,30 +24,66 @@ def nice_step(span: float, lines: int = 4) -> float:
     return next(size * k for k in (1, 2, 2.5, 5, 10) if size * k >= raw)
 
 
+def by_week(sales: list[Sale], lows: list[tuple[date, float]]
+            ) -> tuple[list[Sale], list[tuple[date, float]]]:
+    """Median sale and lowest price of each week, dated by its Monday."""
+    sold: dict[date, list[tuple[float, int]]] = {}
+    for s in sales:
+        sold.setdefault(s.day - timedelta(days=s.day.weekday()), []).append((s.price, s.count))
+    cheapest: dict[date, float] = {}
+    for day, price in lows:
+        monday = day - timedelta(days=day.weekday())
+        cheapest[monday] = min(price, cheapest.get(monday, price))
+    return ([Sale(day, weighted_median(v), sum(c for _, c in v)) for day, v in sold.items()],
+            list(cheapest.items()))
+
+
 class PriceChart(QWidget):
     def __init__(self):
         super().__init__()
         self.sales: list[Sale] = []
         self.lows: list[tuple[date, float]] = []
         self.max_price: float | None = None
+        self.days: int | None = PERIODS["3 месяца"]
+        self._all: tuple[list, list] = ([], [])
+        self._span, self._weekly = 90, False
         self._today = date.today()
         self._hover: date | None = None
         self.setMouseTracking(True)
 
     def show_prices(self, sales: list[Sale], lows: list[tuple[date, float]],
                     max_price: float | None, today: date) -> None:
-        self.sales, self.lows, self.max_price, self._today = sales, lows, max_price, today
+        self._all, self.max_price, self._today = (sales, lows), max_price, today
+        self._select_period()
+
+    def set_period(self, days: int | None) -> None:
+        self.days = days
+        self._select_period()
+
+    def _select_period(self) -> None:
+        sales, lows = self._all
+        first = min([s.day for s in sales[:1]] + [day for day, _ in lows[:1]],
+                    default=self._today)
+        self._span = self.days or max(90, (self._today - first).days)
+        first = self._today - timedelta(days=self._span)
+        self.sales = [s for s in sales if s.day >= first]
+        self.lows = [(day, price) for day, price in lows if day >= first]
+        self._weekly = self._span > MAX_DAILY
+        if self._weekly:
+            self.sales, self.lows = by_week(self.sales, self.lows)
+        self._hover = None
         self.update()
 
     def tooltip(self, day: date) -> list[str]:
         lines = [f"Steam ${s.price:.2f}, продаж: {s.count}" for s in self.sales if s.day == day]
         lines += [f"LIS-SKINS от ${price:.2f}" for d, price in self.lows if d == day]
-        return [f"{day:%d.%m.%Y}", *lines] if lines else []
+        title = f"{day:%d.%m.%Y}"
+        return [f"неделя с {title}" if self._weekly else title, *lines] if lines else []
 
     # Scales
 
     def _plot(self) -> QRectF:
-        return QRectF(58, 28, self.width() - 74, self.height() - 52)
+        return QRectF(58, 28, self.width() - 84, self.height() - 52)
 
     def _range(self) -> tuple[float, float, bool]:
         """Lowest and highest price on the axis, and whether the user's limit fits there."""
@@ -58,7 +97,7 @@ class PriceChart(QWidget):
 
     def _x(self, day: date) -> float:
         plot = self._plot()
-        return plot.right() - (self._today - day).days / DAYS * plot.width()
+        return plot.right() - (self._today - day).days / self._span * plot.width()
 
     # Painting
 
@@ -84,7 +123,7 @@ class PriceChart(QWidget):
         self._draw_series(painter, STEAM, [QPointF(self._x(s.day), y(s.price)) for s in self.sales],
                           dots=len(self.sales) == 1)
         self._draw_series(painter, LIS, [QPointF(self._x(d), y(p)) for d, p in self.lows],
-                          dots=True)
+                          dots=len(self.lows) <= MAX_DOTS)
         if self._hover:
             self._draw_hover(painter, plot)
 
@@ -116,11 +155,11 @@ class PriceChart(QWidget):
                              Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                              f"${price:.{decimals}f}")
             price += step
-        for ago in range(0, DAYS + 1, 15):
-            day = self._today - timedelta(days=ago)
+        for part in range(7):
+            day = self._today - timedelta(days=self._span * part // 6)
             painter.drawText(QRectF(self._x(day) - 30, plot.bottom() + 5, 60, 18),
                              Qt.AlignmentFlag.AlignCenter,
-                             f"{day:%d.%m}")
+                             f"{day:%m.%Y}" if self._weekly else f"{day:%d.%m}")
 
     @staticmethod
     def _draw_series(painter: QPainter, color: QColor, points: list[QPointF], dots: bool) -> None:
