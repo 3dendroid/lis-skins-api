@@ -51,6 +51,13 @@ def test_tray(app, monkeypatch):
     tray.messageClicked.emit()
     assert opened == [best]
 
+    tray.announce_stop("LIS-SKINS не принял токен")
+    assert shown[-1] == ("Проверки остановлены", "LIS-SKINS не принял токен")
+    tray.messageClicked.emit()
+    assert opened == [best]
+    assert window.isVisible()
+    window.hide()
+
     tray.show_window()
     assert window.isVisible()
     next(a for a in tray.contextMenu().actions() if a.text() == "Выход").trigger()

@@ -13,6 +13,7 @@ SKINPORT = "https://api.skinport.com/v1/items"
 TIMEOUT = 15
 CACHE_SECONDS = 30 * 60
 RETRY_SECONDS = 60
+MAX_AGE_SECONDS = 2 * 60 * 60
 
 
 class ApiError(Exception):
@@ -81,12 +82,16 @@ class Skinport:
     def __init__(self, clock=time.monotonic):
         self._clock = clock
         self._prices: dict[str, float | None] = {}
+        self._loaded_at = 0.0
         self._next_load: float | None = None
         self._error: ApiError | None = None
         self._lock = threading.Lock()
 
     def min_price(self, name: str) -> float | None:
-        return self._load().get(name)
+        prices = self._load()
+        if self._error and self._clock() - self._loaded_at > MAX_AGE_SECONDS:
+            raise ApiError(str(self._error))
+        return prices.get(name)
 
     def names(self) -> list[str]:
         return sorted(self._load())
@@ -97,6 +102,7 @@ class Skinport:
                 try:
                     self._prices = self._download()
                     self._error = None
+                    self._loaded_at = self._clock()
                     self._next_load = self._clock() + CACHE_SECONDS
                 except ApiError as error:
                     self._error = error

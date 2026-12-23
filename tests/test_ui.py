@@ -1,4 +1,6 @@
+import sqlite3
 import threading
+from dataclasses import replace
 
 import pytest
 from PySide6.QtCore import QEventLoop, QTimer
@@ -185,7 +187,7 @@ def test_skin_deleted_during_a_check(setup):
     heard = []
     window.notify.connect(heard.append)
     item = offer(watch)
-    services.result = CheckResult([WatchResult(watch, [item])], [item])
+    services.result = CheckResult([WatchResult(watch, [item])])
     window.start_check()
     window.delete_watch(watch)
     runner.finish()
@@ -213,8 +215,86 @@ def test_new_offers_are_announced_together(setup):
     heard = []
     window.notify.connect(heard.append)
     items = [offer(watch), offer(watch, id=2)]
-    check(window, services, runner, CheckResult([WatchResult(watch, items)], items))
+    check(window, services, runner, CheckResult([WatchResult(watch, items)]))
     assert heard == [items]
+    check(window, services, runner, CheckResult([WatchResult(watch, items)]))
+    assert heard == [items]
+
+
+def test_offer_without_market_price_is_not_announced(setup):
+    window, _, services, runner, watch = setup
+    heard = []
+    window.notify.connect(heard.append)
+    item = Offer(watch, Listing(1, NAME, 24, 0.16, None), None, None)
+    check(window, services, runner, CheckResult([WatchResult(watch, [item])]))
+    assert heard == []
+
+
+def test_offer_is_announced_after_the_skin_was_edited_during_a_check(setup):
+    window, store, services, runner, watch = setup
+    heard = []
+    window.notify.connect(heard.append)
+    services.result = CheckResult([WatchResult(watch, [offer(watch)])])
+    window.start_check()
+    edited = replace(watch, max_price=30)
+    window.save_watch(edited)
+    runner.finish()
+    assert heard == []
+    services.result = CheckResult([WatchResult(edited, [offer(edited)])])
+    runner.finish()
+    assert heard == [[offer(edited)]]
+
+
+def test_stopped_checks_are_announced(setup):
+    window, _, services, runner, _ = setup
+    heard = []
+    window.stopped.connect(heard.append)
+    check(window, services, runner, CheckResult(auth_failed=True))
+    assert heard == ["LIS-SKINS не принял токен"]
+
+
+def test_failure_while_showing_results_does_not_stop_checks(setup, monkeypatch):
+    window, store, services, runner, watch = setup
+
+    def locked():
+        raise sqlite3.OperationalError("database is locked")
+
+    services.result = CheckResult([WatchResult(watch, [offer(watch)])])
+    window.start_check()
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "watches", locked)
+        runner.finish()
+    assert window.timer.isActive()
+    assert "OperationalError" in window.status_text()
+    window.start_check()
+    assert len(runner.jobs) == 1
+
+
+def test_old_check_does_not_reject_a_new_token(setup):
+    window, _, services, runner, _ = setup
+    services.result = CheckResult(auth_failed=True)
+    window.start_check()
+    window.apply_token("good")
+    old_check, token_check = runner.jobs
+    runner.jobs = [token_check]
+    runner.finish()
+    runner.jobs = [old_check]
+    runner.finish()
+    assert "не принял" not in text(window)
+    services.result = CheckResult()
+    assert len(runner.jobs) == 1
+    runner.finish()
+    assert window.timer.isActive()
+
+
+def test_manual_checks_do_not_lengthen_the_wait(setup):
+    window, _, services, runner, _ = setup
+    for _ in range(4):
+        check(window, services, runner, CheckResult(rate_limited=True))
+    assert window.timer.interval() == 600_000
+    window.timer.timeout.emit()
+    runner.finish()
+    assert window.timer.interval() == 1_200_000
 
 
 def test_rate_limit_slows_checks_down(setup):

@@ -131,6 +131,18 @@ def test_skinport_keeps_old_prices_when_refresh_fails(server):
     assert skinport.min_price("K") == 900
 
 
+def test_skinport_prices_older_than_two_hours_are_not_used(server):
+    now = [1000.0]
+    server.reply = Response([price("K", 900)])
+    skinport = Skinport(clock=lambda: now[0])
+    skinport.min_price("K")
+    now[0] += 121 * 60
+    server.reply = Response({}, 500)
+    with pytest.raises(ApiError):
+        skinport.min_price("K")
+    assert skinport.names() == ["K"]
+
+
 def test_failed_skinport_is_not_asked_again_at_once(server):
     now = [1000.0]
     server.reply = Response({}, 429)

@@ -33,20 +33,20 @@ def test_saving_existing_watch_updates_it(store):
 def test_lowest_price_of_the_day_is_kept(store):
     watch = store.save_watch(Watch(None, "AK", 26))
     for price in (25, 24, 26):
-        store.record_min(watch.id, TODAY, price)
+        store.record_min(watch, TODAY, price)
     assert store.daily_minima(watch.id, TODAY + timedelta(days=1)) == [24]
 
 
 def test_history_covers_fourteen_days_before_today(store):
     watch = store.save_watch(Watch(None, "AK", 26))
     for ago in (0, 1, 14, 15):
-        store.record_min(watch.id, TODAY - timedelta(days=ago), 10 + ago)
+        store.record_min(watch, TODAY - timedelta(days=ago), 10 + ago)
     assert sorted(store.daily_minima(watch.id, TODAY)) == [11, 24]
 
 
 def test_only_a_float_change_clears_history(store):
     watch = store.save_watch(Watch(None, "AK", 26, 0.2))
-    store.record_min(watch.id, TODAY, 25)
+    store.record_min(watch, TODAY, 25)
     tomorrow = TODAY + timedelta(days=1)
     watch = store.save_watch(replace(watch, max_price=30))
     assert store.daily_minima(watch.id, tomorrow) == [25]
@@ -56,7 +56,7 @@ def test_only_a_float_change_clears_history(store):
 
 def test_deleting_a_watch_deletes_its_history(store):
     watch = store.save_watch(Watch(None, "AK", 26))
-    store.record_min(watch.id, TODAY, 25)
+    store.record_min(watch, TODAY, 25)
     store.delete_watch(watch.id)
     assert store.watches() == []
     assert store.daily_minima(watch.id, TODAY + timedelta(days=1)) == []
@@ -65,10 +65,19 @@ def test_deleting_a_watch_deletes_its_history(store):
 def test_price_for_a_deleted_watch_is_not_recorded(store):
     watch = store.save_watch(Watch(None, "AK", 26))
     store.delete_watch(watch.id)
-    store.record_min(watch.id, TODAY, 25)
+    store.record_min(watch, TODAY, 25)
     assert store.daily_minima(watch.id, TODAY + timedelta(days=1)) == []
 
 
 def test_notification_repeats_only_when_cheaper(store):
-    claims = [store.claim_notification(1, p) for p in (25, 25, 26, 24, 24.5)]
-    assert claims == [True, False, False, True, False]
+    claims = [store.claim_notifications([(1, p)]) for p in (25, 25, 26, 24, 24.5)]
+    assert claims == [[True], [False], [False], [True], [False]]
+    assert store.claim_notifications([(1, 24), (2, 30)]) == [False, True]
+
+
+def test_price_found_with_an_old_float_limit_is_not_recorded(store):
+    old = store.save_watch(Watch(None, "AK", 50, 0.2))
+    new = store.save_watch(replace(old, max_float=0.1))
+    store.record_min(old, TODAY, 24)
+    store.record_min(new, TODAY, 41)
+    assert store.daily_minima(new.id, TODAY + timedelta(days=1)) == [41]

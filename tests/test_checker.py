@@ -14,6 +14,7 @@ class FakeLis:
     def __init__(self, lots):
         self.lots = lots
         self.asked = []
+        self.token_error = None
 
     def search(self, name, max_float):
         self.asked.append((name, max_float))
@@ -21,6 +22,10 @@ class FakeLis:
         if isinstance(reply, Exception):
             raise reply
         return reply
+
+    def check_token(self):
+        if self.token_error:
+            raise self.token_error
 
 
 class FakeSkinport:
@@ -59,29 +64,19 @@ def test_skin_without_listings(store):
     assert result.results[0].error is None
 
 
-def test_offer_is_announced_once(store):
-    store.save_watch(Watch(None, "A", 50))
-    checker = Checker(store, FakeLis({"A": [lot(20)]}), FakeSkinport({"A": 30}))
-    assert [o.listing.price for o in checker.run(TODAY).notify] == [20]
-    second = checker.run(TODAY)
-    assert second.notify == []
-    assert len(second.results[0].offers) == 1
-
-
-def test_offer_without_market_price_is_shown_but_not_announced(store):
+def test_offer_without_market_price_has_no_discount(store):
     store.save_watch(Watch(None, "A", 50))
     result = Checker(store, FakeLis({"A": [lot(20)]}), FakeSkinport()).run(TODAY)
     assert result.results[0].offers[0].discount is None
-    assert result.notify == []
 
 
 def test_one_failed_skin_does_not_stop_the_others(store):
     for name in "ABC":
         store.save_watch(Watch(None, name, 50))
-    lis = FakeLis({"A": ApiError("нет связи"), "B": [lot(20, id=2)], "C": [lot(20, id=3)]})
-    result = Checker(store, lis, FakeSkinport({"B": 30, "C": 30})).run(TODAY)
-    assert [r.error for r in result.results] == ["нет связи", None, None]
-    assert len(result.notify) == 2
+    lis = FakeLis({"A": ApiError("нет связи"), "B": RuntimeError("boom"), "C": [lot(20, id=3)]})
+    result = Checker(store, lis, FakeSkinport({"C": 30})).run(TODAY)
+    assert [r.error for r in result.results] == ["нет связи", "Ошибка: RuntimeError", None]
+    assert len(result.results[2].offers) == 1
 
 
 def test_skinport_outage(store):
@@ -89,7 +84,7 @@ def test_skinport_outage(store):
     old = store.save_watch(Watch(None, "OLD", 50))
     new = store.save_watch(Watch(None, "NEW", 50))
     for ago in range(1, 8):
-        store.record_min(old.id, TODAY - timedelta(days=ago), 30)
+        store.record_min(old, TODAY - timedelta(days=ago), 30)
     many = [lot(20, id=10)] + [lot(30, id=11 + i) for i in range(5)]
     lis = FakeLis({"F": many, "OLD": [lot(20, id=2)], "NEW": [lot(20, id=3)]})
     result = Checker(store, lis, FakeSkinport(error=ApiError("Skinport: нет связи"))).run(TODAY)
@@ -106,9 +101,18 @@ def test_token_and_limit_problems_stop_the_run(store, error, field):
     store.save_watch(Watch(None, "A", 50))
     store.save_watch(Watch(None, "B", 50))
     lis = FakeLis({"A": error, "B": []})
+    lis.token_error = AuthError("x")
     result = Checker(store, lis, FakeSkinport()).run(TODAY)
     assert getattr(result, field) is True
     assert len(lis.asked) == 1
+
+
+def test_refused_search_with_a_good_token_is_an_ordinary_error(store):
+    store.save_watch(Watch(None, "A", 50))
+    store.save_watch(Watch(None, "B", 50))
+    result = Checker(store, FakeLis({"A": AuthError("x"), "B": []}), FakeSkinport()).run(TODAY)
+    assert result.auth_failed is False
+    assert [r.error for r in result.results] == ["LIS-SKINS отклонил запрос", None]
 
 
 def test_interval_doubles_while_limited():
@@ -116,3 +120,5 @@ def test_interval_doubles_while_limited():
     assert next_interval(300, 300, limited) == 600
     assert next_interval(300, 600, limited) == 1200
     assert next_interval(300, 1200, ok) == 300
+    assert next_interval(300, 2400, limited) == 3600
+    assert next_interval(7200, 7200, limited) == 7200

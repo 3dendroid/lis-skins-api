@@ -109,6 +109,10 @@ class Tray(QSystemTrayIcon):
         self._last = best(offers)
         self.showMessage(*message(offers), icon(), 10_000)
 
+    def announce_stop(self, reason: str) -> None:
+        self._last = None
+        self.showMessage("Проверки остановлены", reason, icon(), 10_000)
+
     def show_window(self) -> None:
         self._window.showNormal()
         self._window.raise_()
@@ -121,6 +125,8 @@ class Tray(QSystemTrayIcon):
     def _open_last(self) -> None:
         if self._last:
             open_listing(self._last)
+        else:
+            self.show_window()
 
 
 def main() -> int:
@@ -145,6 +151,7 @@ def main() -> int:
     window = MainWindow(store, Services(folder, store))
     tray = Tray(window, app.quit)
     window.notify.connect(tray.announce)
+    window.stopped.connect(tray.announce_stop)
     tray.show()
     window.show()
     return app.exec()

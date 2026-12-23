@@ -38,7 +38,7 @@ class Store:
 
     def _write(self, sql, args=()):
         with closing(self._connect()) as db, db:
-            return db.execute(sql, args)
+            db.execute(sql, args)
 
     def watches(self) -> list[Watch]:
         rows = self._read(
@@ -68,12 +68,13 @@ class Store:
             db.execute("DELETE FROM history WHERE watch_id = ?", (watch_id,))
             db.execute("DELETE FROM watches WHERE id = ?", (watch_id,))
 
-    def record_min(self, watch_id: int, day: date, price: float) -> None:
+    def record_min(self, watch: Watch, day: date, price: float) -> None:
+        """Ignored if the skin was deleted or got another float limit in the meantime."""
         self._write(
             "INSERT INTO history SELECT ?, ?, ? WHERE EXISTS "
-            "(SELECT 1 FROM watches WHERE id = ?) "
+            "(SELECT 1 FROM watches WHERE id = ? AND name = ? AND max_float IS ?) "
             "ON CONFLICT (watch_id, day) DO UPDATE SET price = min(price, excluded.price)",
-            (watch_id, day.isoformat(), price, watch_id))
+            (watch.id, day.isoformat(), price, watch.id, watch.name, watch.max_float))
 
     def daily_minima(self, watch_id: int, today: date) -> list[float]:
         first = today - timedelta(days=HISTORY_DAYS)
@@ -82,13 +83,13 @@ class Store:
             (watch_id, first.isoformat(), today.isoformat()))
         return [price for (price,) in rows]
 
-    def claim_notification(self, listing_id: int, price: float) -> bool:
-        """True if this listing was not announced yet, or is cheaper than when it was."""
-        cursor = self._write(
-            "INSERT INTO notified VALUES (?, ?) ON CONFLICT (listing_id) "
-            "DO UPDATE SET price = excluded.price WHERE excluded.price < price",
-            (listing_id, price))
-        return cursor.rowcount > 0
+    def claim_notifications(self, listings: list[tuple[int, float]]) -> list[bool]:
+        """For each (listing id, price): True if not announced yet, or cheaper than it was."""
+        with closing(self._connect()) as db, db:
+            return [db.execute(
+                "INSERT INTO notified VALUES (?, ?) ON CONFLICT (listing_id) "
+                "DO UPDATE SET price = excluded.price WHERE excluded.price < price",
+                listing).rowcount > 0 for listing in listings]
 
     def get(self, key: str, default: str) -> str:
         rows = self._read("SELECT value FROM settings WHERE key = ?", (key,))

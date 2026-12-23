@@ -234,6 +234,7 @@ class SettingsDialog(QDialog):
 
 class MainWindow(QMainWindow):
     notify = Signal(list)  # new offers of one check
+    stopped = Signal(str)  # checks stopped until the user acts
 
     def __init__(self, store, services, run=run_in_background):
         super().__init__()
@@ -242,12 +243,14 @@ class MainWindow(QMainWindow):
         self._loading_names = False
         self._busy = False
         self._check_again = False
+        self._scheduled = False
+        self._token_changed = False
         self._results: dict[int, WatchResult] = {}
         self._outdated: set[int] = set()
         self._images = ImageLoader(self)
-        self._interval = self._base_interval()
+        self._base = self._interval = self._base_interval()
         self.timer = QTimer(self, singleShot=True)
-        self.timer.timeout.connect(self.start_check)
+        self.timer.timeout.connect(self._scheduled_check)
 
         self.setWindowTitle("Монитор скинов LIS-SKINS")
         self.resize(1060, 660)
@@ -379,10 +382,7 @@ class MainWindow(QMainWindow):
     def save_watch(self, watch: Watch) -> None:
         self._store.save_watch(watch)
         self._watches_changed()
-        if self._busy:
-            self._check_again = True
-        else:
-            self.start_check()
+        self._request_check()
 
     def delete_watch(self, watch: Watch) -> None:
         self._store.delete_watch(watch.id)
@@ -403,58 +403,88 @@ class MainWindow(QMainWindow):
     def _base_interval(self) -> int:
         return int(self._store.get("interval", DEFAULT_INTERVAL)) * 60
 
+    def _request_check(self) -> None:
+        """Something changed: check now, or once more if a check is already running."""
+        if self._busy:
+            self._check_again = True
+        else:
+            self.start_check()
+
+    def _scheduled_check(self) -> None:
+        self._scheduled = True
+        self.start_check()
+
     def start_check(self) -> None:
         if self._busy:
             return
         if not self._services.has_token():
-            self._ask_for_token("Чтобы следить за ценами, нужен токен LIS-SKINS")
+            self._stop("Чтобы следить за ценами, нужен токен LIS-SKINS")
             return
         self.timer.stop()
         self._busy = True
+        self._token_changed = False
         self._check_button.setEnabled(False)
         self.statusBar().showMessage("Проверяю цены…")
         self._run(self._services.check, self._check_done, self._check_failed)
 
     def _check_done(self, check: CheckResult) -> None:
+        rejected = check.auth_failed and not self._token_changed
+        # Checks asked for by hand do not make the wait longer.
+        if self._scheduled or self._interval == self._base or not check.rate_limited:
+            self._interval = next_interval(self._base, self._interval, check)
+        self._plan_next(stop=rejected)
+        try:
+            self._apply(check)
+        except Exception as error:  # the next check is already planned
+            self._report(f"Ошибка: {type(error).__name__}")
+            return
+        errors = [r.error for r in check.results if r.error]
+        if rejected:
+            reason = "LIS-SKINS не принял токен"
+            self._stop(reason)
+            self.stopped.emit(reason)
+            return
+        self._banner.hide()
+        if check.rate_limited:
+            self._report("LIS-SKINS просит делать запросы реже")
+        else:
+            self._report(errors[0] if errors else check.warning)
+        if self._check_again and not check.rate_limited:
+            self._check_again = False
+            self.start_check()
+
+    def _check_failed(self, error: Exception) -> None:
+        self._plan_next(stop=False)
+        self._outdated = set(self._results)
+        self._show_results()
+        self._report(f"Ошибка проверки: {type(error).__name__}")
+
+    def _plan_next(self, stop: bool) -> None:
+        """Comes before anything that can fail, so that checks never stop silently."""
+        self._busy = self._scheduled = False
+        self._check_button.setEnabled(True)
+        if not stop:
+            self.timer.start(self._interval * 1000)
+
+    def _apply(self, check: CheckResult) -> None:
         answered = {r.watch.id for r in check.results if r.error is None}
         for result in check.results:
-            known = self._results.get(result.watch.id)
-            if result.error is None or known is None:
+            if result.error is None or result.watch.id not in self._results:
                 self._results[result.watch.id] = result
         self._outdated = set(self._results) - answered
         self._drop_old_results()
+        self._show_results()
 
-        errors = [r.error for r in check.results if r.error]
-        self._interval = next_interval(self._base_interval(), self._interval, check)
-        if check.rate_limited:
-            problem = "LIS-SKINS просит делать запросы реже"
-        else:
-            problem = errors[0] if errors else check.warning
-        self._finish_check(problem, resume=not check.auth_failed)
-
-        if check.auth_failed:
-            self._ask_for_token("LIS-SKINS не принял токен")
         watches = self._store.watches()
-        fresh = [o for o in check.notify if o.watch in watches]
+        offers = [o for r in check.results if r.watch in watches
+                  for o in r.offers if o.discount is not None]
+        # Claimed here, not in the checker: only offers that are really announced count.
+        claims = self._store.claim_notifications([(o.listing.id, o.listing.price) for o in offers])
+        fresh = [o for o, new in zip(offers, claims) if new]
         if fresh:
             self.notify.emit(fresh)
 
-    def _check_failed(self, error: Exception) -> None:
-        self._outdated = set(self._results)
-        self._finish_check(f"Ошибка проверки: {type(error).__name__}", resume=True)
-
-    def _finish_check(self, problem: str | None, resume: bool) -> None:
-        self._busy = False
-        self._check_button.setEnabled(True)
-        self._show_results()
-        if not resume:
-            return
-        self._banner.hide()
-        if self._check_again:
-            self._check_again = False
-            self.start_check()
-            return
-        self.timer.start(self._interval * 1000)
+    def _report(self, problem: str | None) -> None:
         now = datetime.now()
         following = now + timedelta(seconds=self._interval)
         text = f"Проверено в {now:%H:%M}, следующая проверка в {following:%H:%M}"
@@ -462,7 +492,7 @@ class MainWindow(QMainWindow):
 
     # Settings
 
-    def _ask_for_token(self, reason: str) -> None:
+    def _stop(self, reason: str) -> None:
         self.timer.stop()
         self._banner_text.setText(reason)
         self._banner.show()
@@ -472,10 +502,11 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self._base_interval() // 60, self._services.has_token(), self)
         if not dialog.exec():
             return
-        self._store.set("interval", str(dialog.interval.value()))
-        self._interval = self._base_interval()
-        if self.timer.isActive():
-            self.timer.start(self._interval * 1000)
+        if dialog.interval.value() * 60 != self._base:
+            self._store.set("interval", str(dialog.interval.value()))
+            self._base = self._interval = self._base_interval()
+            if self.timer.isActive():
+                self.timer.start(self._interval * 1000)
         token = dialog.token.text().strip()
         if token:
             self.apply_token(token)
@@ -486,7 +517,8 @@ class MainWindow(QMainWindow):
         def accepted(_):
             self._services.save_token(token)
             self._banner.hide()
-            self.start_check()
+            self._token_changed = True
+            self._request_check()
 
         def rejected(error):
             if isinstance(error, AuthError):
