@@ -1,0 +1,98 @@
+"""Watch list, price history and settings in one SQLite file."""
+
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from datetime import date, timedelta
+
+from .models import Watch
+
+HISTORY_DAYS = 14
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+    max_price REAL NOT NULL, max_float REAL, min_discount REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS history (
+    watch_id INTEGER NOT NULL, day TEXT NOT NULL, price REAL NOT NULL,
+    PRIMARY KEY (watch_id, day));
+CREATE TABLE IF NOT EXISTS notified (listing_id INTEGER PRIMARY KEY, price REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
+class Store:
+    """Opens a connection per call: the window and the worker thread share the file."""
+
+    def __init__(self, path):
+        self._path = path
+        with closing(self._connect()) as db:
+            db.executescript(SCHEMA)
+
+    def _connect(self):
+        return sqlite3.connect(self._path)
+
+    def _read(self, sql, args=()):
+        with closing(self._connect()) as db:
+            return db.execute(sql, args).fetchall()
+
+    def _write(self, sql, args=()):
+        with closing(self._connect()) as db, db:
+            return db.execute(sql, args)
+
+    def watches(self) -> list[Watch]:
+        rows = self._read(
+            "SELECT id, name, max_price, max_float, min_discount FROM watches ORDER BY id")
+        return [Watch(*row) for row in rows]
+
+    def save_watch(self, watch: Watch) -> Watch:
+        values = (watch.name, watch.max_price, watch.max_float, watch.min_discount)
+        with closing(self._connect()) as db, db:
+            if watch.id is None:
+                cursor = db.execute(
+                    "INSERT INTO watches (name, max_price, max_float, min_discount) "
+                    "VALUES (?, ?, ?, ?)", values)
+                return replace(watch, id=cursor.lastrowid)
+            # A different float limit is a different market, so its history starts over.
+            db.execute(
+                "DELETE FROM history WHERE watch_id = ? AND EXISTS "
+                "(SELECT 1 FROM watches WHERE id = ? AND (max_float IS NOT ? OR name != ?))",
+                (watch.id, watch.id, watch.max_float, watch.name))
+            db.execute(
+                "UPDATE watches SET name = ?, max_price = ?, max_float = ?, min_discount = ? "
+                "WHERE id = ?", (*values, watch.id))
+        return watch
+
+    def delete_watch(self, watch_id: int) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute("DELETE FROM history WHERE watch_id = ?", (watch_id,))
+            db.execute("DELETE FROM watches WHERE id = ?", (watch_id,))
+
+    def record_min(self, watch_id: int, day: date, price: float) -> None:
+        self._write(
+            "INSERT INTO history SELECT ?, ?, ? WHERE EXISTS "
+            "(SELECT 1 FROM watches WHERE id = ?) "
+            "ON CONFLICT (watch_id, day) DO UPDATE SET price = min(price, excluded.price)",
+            (watch_id, day.isoformat(), price, watch_id))
+
+    def daily_minima(self, watch_id: int, today: date) -> list[float]:
+        first = today - timedelta(days=HISTORY_DAYS)
+        rows = self._read(
+            "SELECT price FROM history WHERE watch_id = ? AND day >= ? AND day < ?",
+            (watch_id, first.isoformat(), today.isoformat()))
+        return [price for (price,) in rows]
+
+    def claim_notification(self, listing_id: int, price: float) -> bool:
+        """True if this listing was not announced yet, or is cheaper than when it was."""
+        cursor = self._write(
+            "INSERT INTO notified VALUES (?, ?) ON CONFLICT (listing_id) "
+            "DO UPDATE SET price = excluded.price WHERE excluded.price < price",
+            (listing_id, price))
+        return cursor.rowcount > 0
+
+    def get(self, key: str, default: str) -> str:
+        rows = self._read("SELECT value FROM settings WHERE key = ?", (key,))
+        return rows[0][0] if rows else default
+
+    def set(self, key: str, value: str) -> None:
+        self._write("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))

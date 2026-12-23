@@ -1,0 +1,74 @@
+from dataclasses import replace
+from datetime import date, timedelta
+
+import pytest
+
+from skin_watcher.models import Watch
+from skin_watcher.storage import Store
+
+TODAY = date(2026, 12, 23)
+
+
+@pytest.fixture
+def store(tmp_path):
+    return Store(tmp_path / "test.db")
+
+
+def test_watches_and_settings_survive_reopening(tmp_path):
+    path = tmp_path / "test.db"
+    saved = Store(path).save_watch(Watch(None, "★ Нож", 26, 0.2, 0.15))
+    Store(path).set("interval", "10")
+    assert saved.id is not None
+    assert Store(path).watches() == [saved]
+    assert Store(path).get("interval", "5") == "10"
+    assert Store(path).get("missing", "5") == "5"
+
+
+def test_saving_existing_watch_updates_it(store):
+    saved = store.save_watch(Watch(None, "AK", 26))
+    changed = store.save_watch(replace(saved, max_price=30))
+    assert store.watches() == [changed]
+
+
+def test_lowest_price_of_the_day_is_kept(store):
+    watch = store.save_watch(Watch(None, "AK", 26))
+    for price in (25, 24, 26):
+        store.record_min(watch.id, TODAY, price)
+    assert store.daily_minima(watch.id, TODAY + timedelta(days=1)) == [24]
+
+
+def test_history_covers_fourteen_days_before_today(store):
+    watch = store.save_watch(Watch(None, "AK", 26))
+    for ago in (0, 1, 14, 15):
+        store.record_min(watch.id, TODAY - timedelta(days=ago), 10 + ago)
+    assert sorted(store.daily_minima(watch.id, TODAY)) == [11, 24]
+
+
+def test_only_a_float_change_clears_history(store):
+    watch = store.save_watch(Watch(None, "AK", 26, 0.2))
+    store.record_min(watch.id, TODAY, 25)
+    tomorrow = TODAY + timedelta(days=1)
+    watch = store.save_watch(replace(watch, max_price=30))
+    assert store.daily_minima(watch.id, tomorrow) == [25]
+    store.save_watch(replace(watch, max_float=None))
+    assert store.daily_minima(watch.id, tomorrow) == []
+
+
+def test_deleting_a_watch_deletes_its_history(store):
+    watch = store.save_watch(Watch(None, "AK", 26))
+    store.record_min(watch.id, TODAY, 25)
+    store.delete_watch(watch.id)
+    assert store.watches() == []
+    assert store.daily_minima(watch.id, TODAY + timedelta(days=1)) == []
+
+
+def test_price_for_a_deleted_watch_is_not_recorded(store):
+    watch = store.save_watch(Watch(None, "AK", 26))
+    store.delete_watch(watch.id)
+    store.record_min(watch.id, TODAY, 25)
+    assert store.daily_minima(watch.id, TODAY + timedelta(days=1)) == []
+
+
+def test_notification_repeats_only_when_cheaper(store):
+    claims = [store.claim_notification(1, p) for p in (25, 25, 26, 24, 24.5)]
+    assert claims == [True, False, False, True, False]
