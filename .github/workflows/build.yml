@@ -1,0 +1,44 @@
+name: Build Windows app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, claude/adoring-wright-amvvem]
+    paths-ignore: ["docs/**", "**.md"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - run: pyinstaller --noconfirm skin_watcher.spec
+      - name: Check that the app starts and contains the image map
+        shell: pwsh
+        run: |
+          if (-not (pyi-archive_viewer -l dist/SkinWatcher.exe | Select-String "images.json.gz")) { throw "no image map" }
+          $app = Start-Process dist/SkinWatcher.exe -PassThru
+          Start-Sleep 20
+          if ($app.HasExited) { throw "the app exited with code $($app.ExitCode)" }
+          if (-not (Test-Path dist/skin_watcher.db)) { throw "the app did not create its database" }
+          taskkill /F /T /IM SkinWatcher.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SkinWatcher
+          path: dist/SkinWatcher.exe

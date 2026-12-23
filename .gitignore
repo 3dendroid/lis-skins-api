@@ -6,3 +6,4 @@ build/
 dist/
 search_results/
 .superpowers/
+skin_watcher.lock

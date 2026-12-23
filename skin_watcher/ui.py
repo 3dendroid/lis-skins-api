@@ -313,6 +313,11 @@ class MainWindow(QMainWindow):
         layout.addLayout(right, 2)
         self.setCentralWidget(root)
 
+    def closeEvent(self, event) -> None:
+        """The app keeps watching from the tray."""
+        event.ignore()
+        self.hide()
+
     def status_text(self) -> str:
         return self.statusBar().currentMessage()
 
