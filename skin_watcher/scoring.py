@@ -1,0 +1,62 @@
+"""Decides what a skin normally costs and which listings are good offers."""
+
+from statistics import median
+
+from .models import Listing, Offer, Reference, Watch
+
+MIN_HISTORY_DAYS = 7
+SAMPLE_SIZE = 10
+MIN_SAMPLE = 5
+CLOSE_DISCOUNT = 0.02
+EPS = 1e-9
+
+
+def float_matches(watch: Watch, listing: Listing) -> bool:
+    if watch.max_float is None:
+        return True
+    return listing.float_value is not None and listing.float_value <= watch.max_float
+
+
+def reference_price(watch: Watch, skinport_min: float | None, history: list[float],
+                    listings: list[Listing]) -> Reference | None:
+    """`history` holds daily minimum prices, today excluded."""
+    usual = median(history) if len(history) >= MIN_HISTORY_DAYS else None
+
+    if watch.max_float is not None:
+        # Skinport has one price for all floats, so it would understate the market here.
+        if usual is not None:
+            return Reference(usual, False)
+        prices = sorted(x.price for x in listings if float_matches(watch, x))
+        if len(prices) < MIN_SAMPLE:
+            return None
+        return Reference(median(prices[:SAMPLE_SIZE]), True)
+
+    known = [p for p in (skinport_min, usual) if p is not None]
+    return Reference(min(known), usual is None) if known else None
+
+
+def find_offers(watch: Watch, listings: list[Listing],
+                reference: Reference | None) -> list[Offer]:
+    suitable = [x for x in listings if x.price <= watch.max_price and float_matches(watch, x)]
+    if reference is None:
+        return [Offer(watch, x, None, None) for x in sorted(suitable, key=lambda x: x.price)]
+
+    offers = [Offer(watch, x, reference, 1 - x.price / reference.price) for x in suitable]
+    offers = [o for o in offers if o.discount >= watch.min_discount - EPS]
+    return _ordered(offers)
+
+
+def _ordered(offers: list[Offer]) -> list[Offer]:
+    """Biggest discount first; close discounts are ordered by float."""
+    groups: list[list[Offer]] = []
+    for offer in sorted(offers, key=lambda o: -o.discount):
+        if groups and groups[-1][0].discount - offer.discount < CLOSE_DISCOUNT - EPS:
+            groups[-1].append(offer)
+        else:
+            groups.append([offer])
+    return [o for group in groups for o in sorted(group, key=_float_or_last)]
+
+
+def _float_or_last(offer: Offer) -> float:
+    value = offer.listing.float_value
+    return value if value is not None else 2.0
