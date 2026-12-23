@@ -30,7 +30,7 @@ class RateLimited(ApiError):
         self.retry_after = retry_after
 
 
-def _get(site: str, url: str, headers: dict, params: dict | None = None):
+def fetch(site: str, url: str, headers: dict, params: dict | None = None):
     # `from None`: request errors may quote headers and URLs, keep them out of messages.
     try:
         response = requests.get(url, headers=headers, params=params, timeout=TIMEOUT)
@@ -43,8 +43,12 @@ def _get(site: str, url: str, headers: dict, params: dict | None = None):
         raise RateLimited(site, int(retry) if retry.isdigit() else 60)
     if response.status_code != 200:
         raise ApiError(f"{site}: ошибка сервера {response.status_code}")
+    return response
+
+
+def _get(site: str, url: str, headers: dict, params: dict | None = None):
     try:
-        return response.json()
+        return fetch(site, url, headers, params).json()
     except ValueError:
         raise ApiError(f"{site}: непонятный ответ") from None
 

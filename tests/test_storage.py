@@ -44,6 +44,14 @@ def test_history_covers_fourteen_days_before_today(store):
     assert sorted(store.daily_minima(watch.id, TODAY)) == [11, 24]
 
 
+def test_lows_for_the_chart_include_today(store):
+    watch = store.save_watch(Watch(None, "AK", 26))
+    for ago in (0, 90, 91):
+        store.record_min(watch, TODAY - timedelta(days=ago), 10 + ago)
+    assert store.lows(watch.id, TODAY - timedelta(days=90)) == [
+        (TODAY - timedelta(days=90), 100), (TODAY, 10)]
+
+
 def test_only_a_float_change_clears_history(store):
     watch = store.save_watch(Watch(None, "AK", 26, 0.2))
     store.record_min(watch, TODAY, 25)

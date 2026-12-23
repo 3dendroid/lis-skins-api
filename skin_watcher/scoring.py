@@ -1,12 +1,15 @@
 """Decides what a skin normally costs and which listings are good offers."""
 
+from datetime import date, timedelta
 from statistics import median
 
-from .models import Listing, Offer, Reference, Watch
+from .models import Listing, Offer, Reference, Sale, Watch
+from .weighted import weighted_median
 
 MIN_HISTORY_DAYS = 7
 SAMPLE_SIZE = 10
 MIN_SAMPLE = 5
+MIN_SALES = 5
 CLOSE_DISCOUNT = 0.02
 EPS = 1e-9
 
@@ -17,13 +20,22 @@ def float_matches(watch: Watch, listing: Listing) -> bool:
     return listing.float_value is not None and listing.float_value <= watch.max_float
 
 
+def steam_price(sales: list[Sale], today: date) -> float | None:
+    """What people paid on Steam in the last week, or month if there were few sales."""
+    for days in (7, 30):
+        recent = [(s.price, s.count) for s in sales if s.day > today - timedelta(days=days)]
+        if sum(count for _, count in recent) >= MIN_SALES:
+            return weighted_median(recent)
+    return None
+
+
 def reference_price(watch: Watch, skinport_min: float | None, history: list[float],
-                    listings: list[Listing]) -> Reference | None:
+                    listings: list[Listing], steam: float | None = None) -> Reference | None:
     """`history` holds daily minimum prices, today excluded."""
     usual = median(history) if len(history) >= MIN_HISTORY_DAYS else None
 
     if watch.max_float is not None:
-        # Skinport has one price for all floats, so it would understate the market here.
+        # Skinport and Steam have one price for all floats, so they would understate the market here.
         if usual is not None:
             return Reference(usual, False)
         prices = sorted(x.price for x in listings if float_matches(watch, x))
@@ -31,7 +43,7 @@ def reference_price(watch: Watch, skinport_min: float | None, history: list[floa
             return None
         return Reference(median(prices[:SAMPLE_SIZE]), True)
 
-    known = [p for p in (skinport_min, usual) if p is not None]
+    known = [p for p in (skinport_min, usual, steam) if p is not None]
     return Reference(min(known), usual is None) if known else None
 
 

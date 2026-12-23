@@ -1,7 +1,7 @@
 """Main window: watch list on the left, good offers on the right."""
 
 import threading
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import shiboken6
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (
 from .api import AuthError, market_url
 from .checker import CheckResult, WatchResult, next_interval
 from .images import image_url
-from .models import Offer, Watch
+from .models import Offer, Sale, Watch
+from .price_chart import DAYS, PriceChart
 
 OFFERS_PER_SKIN = 5
 DEFAULT_INTERVAL = "5"
@@ -247,13 +248,15 @@ class MainWindow(QMainWindow):
         self._token_changed = False
         self._results: dict[int, WatchResult] = {}
         self._outdated: set[int] = set()
+        self._chart_name: str | None = None
+        self._sales: list[Sale] = []
         self._images = ImageLoader(self)
         self._base = self._interval = self._base_interval()
         self.timer = QTimer(self, singleShot=True)
         self.timer.timeout.connect(self._scheduled_check)
 
         self.setWindowTitle("Монитор скинов LIS-SKINS")
-        self.resize(1060, 660)
+        self.resize(1060, 740)
         self._build()
         self._show_watches()
         self._show_results()
@@ -267,7 +270,7 @@ class MainWindow(QMainWindow):
         self._list.setWordWrap(False)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._list.itemDoubleClicked.connect(self._edit_selected)
-        self._list.itemSelectionChanged.connect(self._update_buttons)
+        self._list.itemSelectionChanged.connect(self._selection_changed)
         add = QPushButton("Добавить", objectName="primary")
         add.clicked.connect(self._add)
         self._edit = QPushButton("Изменить")
@@ -308,13 +311,25 @@ class MainWindow(QMainWindow):
         right = QVBoxLayout()
         right.addLayout(header)
         right.addWidget(self._banner)
-        right.addWidget(self._scroll)
+        right.addWidget(self._scroll, 1)
+        right.addWidget(self._build_chart())
 
         root = QWidget()
         layout = QHBoxLayout(root)
         layout.addLayout(left, 1)
         layout.addLayout(right, 2)
         self.setCentralWidget(root)
+
+    def _build_chart(self) -> QFrame:
+        self._chart_card = QFrame(objectName="card")
+        layout = QVBoxLayout(self._chart_card)
+        self._chart_title = label("", "name")
+        self._chart_note = label("", "warning")
+        self.chart = PriceChart()
+        self.chart.setFixedHeight(210)
+        for widget in (self._chart_title, self._chart_note, self.chart):
+            layout.addWidget(widget)
+        return self._chart_card
 
     def closeEvent(self, event) -> None:
         """The app keeps watching from the tray."""
@@ -327,12 +342,64 @@ class MainWindow(QMainWindow):
     # Watch list
 
     def _show_watches(self) -> None:
+        selected = self._selected()
+        self._list.blockSignals(True)
         self._list.clear()
         for watch in self._store.watches():
             item = QListWidgetItem(f"{watch.name}\n{describe(watch)}")
             item.setData(Qt.ItemDataRole.UserRole, watch)
             self._list.addItem(item)
+            if selected and watch.id == selected.id:
+                self._list.setCurrentItem(item)
+        if self._list.count() and self._selected() is None:
+            self._list.setCurrentRow(0)
+        self._list.blockSignals(False)
+        self._selection_changed()
+
+    def select(self, watch: Watch) -> None:
+        for row in range(self._list.count()):
+            if self._list.item(row).data(Qt.ItemDataRole.UserRole).id == watch.id:
+                self._list.setCurrentRow(row)
+
+    def _selection_changed(self) -> None:
         self._update_buttons()
+        watch = self._selected()
+        name = watch.name if watch else None
+        if name != self._chart_name:
+            self._chart_name, self._sales = name, []
+            self._chart_note.setText("")
+            if watch:
+                self._load_sales(name)
+        self._draw_chart()
+
+    def _load_sales(self, name: str) -> None:
+        def loaded(sales):
+            if name == self._chart_name:
+                self._sales = sales
+                self._chart_note.setText("")
+                self._draw_chart()
+
+        def failed(error):
+            if name == self._chart_name:
+                self._chart_note.setText(str(error))
+                self._draw_chart()
+
+        if not self._sales:
+            self._chart_note.setText("Загружаю продажи Steam…")
+        self._run(lambda: self._services.steam_sales(name), loaded, failed)
+
+    def _draw_chart(self) -> None:
+        watch = self._selected()
+        self._chart_card.setVisible(watch is not None)
+        if watch is None:
+            return
+        limit = "" if watch.max_float is None else (
+            f" (LIS-SKINS с float до {watch.max_float:g}, Steam с любым)")
+        self._chart_title.setText(watch.name + limit)
+        self._chart_note.setVisible(bool(self._chart_note.text()))
+        today = date.today()
+        lows = self._store.lows(watch.id, today - timedelta(days=DAYS))
+        self.chart.show_prices(self._sales, lows, watch.max_price, today)
 
     def _selected(self) -> Watch | None:
         items = self._list.selectedItems()
@@ -474,6 +541,9 @@ class MainWindow(QMainWindow):
         self._outdated = set(self._results) - answered
         self._drop_old_results()
         self._show_results()
+        if self._chart_name:
+            self._load_sales(self._chart_name)  # cached, so usually instant
+        self._draw_chart()
 
         watches = self._store.watches()
         offers = [o for r in check.results if r.watch in watches
@@ -560,6 +630,8 @@ class MainWindow(QMainWindow):
         if result.error:
             return result.error
         text = f"сейчас от ${result.lowest.price:.2f}" if result.lowest else "подходящих лотов нет"
+        if result.reference:
+            text += f", рынок ${result.reference.price:.2f}"
         return f"{text} (устарело)" if result.watch.id in self._outdated else text
 
     def _card(self, offer: Offer, outdated: bool) -> QFrame:

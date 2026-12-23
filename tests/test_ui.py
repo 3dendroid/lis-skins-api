@@ -1,6 +1,7 @@
 import sqlite3
 import threading
 from dataclasses import replace
+from datetime import date, timedelta
 
 import pytest
 from PySide6.QtCore import QEventLoop, QTimer
@@ -9,7 +10,8 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 from skin_watcher import images, ui
 from skin_watcher.api import ApiError, AuthError
 from skin_watcher.checker import CheckResult, WatchResult
-from skin_watcher.models import Listing, Offer, Reference, Watch
+from skin_watcher.models import Listing, Offer, Reference, Sale, Watch
+from skin_watcher.price_chart import PriceChart
 from skin_watcher.storage import Store
 from skin_watcher.ui import MainWindow, WatchDialog, run_in_background
 
@@ -24,6 +26,12 @@ def app():
 class FakeServices:
     def __init__(self):
         self.token, self.result, self.token_error = "t", CheckResult(), None
+        self.steam_error = None
+
+    def steam_sales(self, name):
+        if self.steam_error:
+            raise self.steam_error
+        return [Sale(date.today(), 40, 3)]
 
     def has_token(self):
         return bool(self.token)
@@ -52,6 +60,9 @@ class Runner:
     def __call__(self, job, on_done, on_fail):
         self.jobs.append((job, on_done, on_fail))
 
+    def checks(self):
+        return [job for job in self.jobs if job[0].__name__ == "check"]
+
     def finish(self):
         jobs, self.jobs = self.jobs, []
         for job, on_done, on_fail in jobs:
@@ -71,6 +82,7 @@ def setup(app, tmp_path, monkeypatch):
     services, runner = FakeServices(), Runner()
     window = MainWindow(store, services, run=runner)
     runner.finish()
+    runner.finish()  # the chart is refreshed after the check
     yield window, store, services, runner, watch
     window.deleteLater()
 
@@ -117,9 +129,10 @@ def test_offer_without_market_price(setup):
 def test_no_offers_shows_lowest_prices(setup):
     window, _, services, runner, watch = setup
     lowest = Listing(1, NAME, 41.17, 0.18, None)
-    check(window, services, runner, CheckResult([WatchResult(watch, [], lowest)]))
+    check(window, services, runner, CheckResult(
+        [WatchResult(watch, [], lowest, reference=Reference(43.94, True))]))
     assert "Выгодных лотов нет" in text(window)
-    assert "сейчас от $41.17" in text(window)
+    assert "сейчас от $41.17, рынок $43.94" in text(window)
 
 
 def test_many_offers_are_shortened(setup):
@@ -199,7 +212,7 @@ def test_check_does_not_start_twice(setup):
     window, _, _, runner, _ = setup
     window.start_check()
     window.start_check()
-    assert len(runner.jobs) == 1
+    assert len(runner.checks()) == 1
 
 
 def test_list_changed_during_a_check_is_checked_again(setup):
@@ -207,7 +220,7 @@ def test_list_changed_during_a_check_is_checked_again(setup):
     window.start_check()
     window.save_watch(Watch(None, NAME, 10))
     runner.finish()
-    assert len(runner.jobs) == 1
+    assert len(runner.checks()) == 1
 
 
 def test_new_offers_are_announced_together(setup):
@@ -267,7 +280,7 @@ def test_failure_while_showing_results_does_not_stop_checks(setup, monkeypatch):
     assert window.timer.isActive()
     assert "OperationalError" in window.status_text()
     window.start_check()
-    assert len(runner.jobs) == 1
+    assert len(runner.checks()) == 1
 
 
 def test_old_check_does_not_reject_a_new_token(setup):
@@ -282,7 +295,7 @@ def test_old_check_does_not_reject_a_new_token(setup):
     runner.finish()
     assert "не принял" not in text(window)
     services.result = CheckResult()
-    assert len(runner.jobs) == 1
+    assert len(runner.checks()) == 1
     runner.finish()
     assert window.timer.isActive()
 
@@ -303,6 +316,73 @@ def test_rate_limit_slows_checks_down(setup):
     assert window.timer.interval() == 600_000
     check(window, services, runner, CheckResult())
     assert window.timer.interval() == 300_000
+
+
+def test_chart_shows_the_selected_skin(setup):
+    window, store, services, runner, watch = setup
+    assert window.chart.sales == [Sale(date.today(), 40, 3)]
+    store.record_min(watch, date.today(), 41.17)
+    check(window, services, runner, CheckResult())
+    assert window.chart.lows == [(date.today(), 41.17)]
+    assert window.chart.max_price == 26
+
+    other = store.save_watch(Watch(None, "Other", 5))
+    window.save_watch(other)
+    window.select(other)
+    assert window.chart.sales == []
+    runner.finish()
+    assert window.chart.sales == [Sale(date.today(), 40, 3)]
+    assert window.chart.max_price == 5
+
+
+def test_chart_ignores_an_answer_for_another_skin(setup):
+    window, store, _, runner, watch = setup
+    other = store.save_watch(Watch(None, "Other", 5))
+    window.save_watch(other)
+    runner.finish()
+    window.select(other)
+    late, runner.jobs = runner.jobs, []
+    window.select(watch)
+    runner.finish()
+    runner.jobs = [(lambda: [Sale(date.today(), 1, 1)], *late[-1][1:])]
+    runner.finish()
+    assert window.chart.sales == [Sale(date.today(), 40, 3)]
+
+
+def test_chart_explains_missing_steam_prices(setup):
+    window, store, services, runner, _ = setup
+    services.steam_error = ApiError("Steam: нет связи")
+    other = store.save_watch(Watch(None, "Other", 5))
+    window.save_watch(other)
+    window.select(other)
+    runner.finish()
+    assert "Steam: нет связи" in text(window)
+
+
+def test_chart_is_hidden_without_skins(setup):
+    window, _, _, _, watch = setup
+    assert window.chart.isVisibleTo(window)
+    window.delete_watch(watch)
+    assert not window.chart.isVisibleTo(window)
+
+
+def test_chart_tooltip(app):
+    today = date.today()
+    chart = PriceChart()
+    chart.show_prices([Sale(today, 40, 3)], [(today, 41.17)], 50, today)
+    assert chart.tooltip(today) == [f"{today:%d.%m.%Y}", "Steam $40.00, продаж: 3",
+                                    "LIS-SKINS от $41.17"]
+    assert chart.tooltip(today - timedelta(days=5)) == []
+
+
+@pytest.mark.parametrize("sales, lows", [
+    ([], []), ([Sale(date.today(), 40, 3)], []), ([], [(date.today(), 41)]),
+    ([Sale(date.today() - timedelta(days=i), 40, 1) for i in range(90, -1, -1)], [])])
+def test_chart_draws_any_amount_of_data(app, sales, lows):
+    chart = PriceChart()
+    chart.show_prices(sales, lows, 1000, date.today())
+    chart.resize(600, 240)
+    assert not chart.grab().isNull()
 
 
 def test_dialog_accepts_only_known_names(app):

@@ -12,7 +12,8 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from skin_watcher.api import LisSkins, Skinport
 from skin_watcher.checker import Checker, CheckResult
-from skin_watcher.models import Offer
+from skin_watcher.models import Offer, Sale
+from skin_watcher.steam import Steam
 from skin_watcher.storage import Store
 from skin_watcher.ui import MainWindow, apply_theme, format_discount, open_listing
 
@@ -40,6 +41,7 @@ class Services:
         self._env = folder / ".env"
         self._store = store
         self._skinport = Skinport()
+        self._steam = Steam(store)
         values = dotenv_values(self._env) if self._env.exists() else {}
         self.token = values.get(TOKEN_KEY) or ""
 
@@ -50,7 +52,11 @@ class Services:
         return self._skinport.names()
 
     def check(self) -> CheckResult:
-        return Checker(self._store, LisSkins(self.token), self._skinport).run(date.today())
+        checker = Checker(self._store, LisSkins(self.token), self._skinport, self._steam)
+        return checker.run(date.today())
+
+    def steam_sales(self, name: str) -> list[Sale]:
+        return self._steam.sales(name)
 
     def check_token(self, token: str) -> None:
         LisSkins(token).check_token()
