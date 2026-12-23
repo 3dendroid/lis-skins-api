@@ -25,7 +25,8 @@ Watches the skins you choose and notifies you when a listing is cheaper than the
 
 Closing the window leaves the app in the tray; quit from the tray menu.
 
-- **Market price:** the lower of the Skinport minimum and the usual LIS-SKINS price. With a float limit, only LIS-SKINS listings within that limit are compared.
+- **Market price:** the lowest of the Skinport minimum, the usual LIS-SKINS price and recent Steam sales. With a float limit, only LIS-SKINS listings within that limit are compared.
+- **Price chart:** select a skin to see 90 days of Steam sales and the lowest LIS-SKINS price of each day the app was running. Steam prices are read from its market pages, not an official API, so they may stop working when Steam changes them.
 - **"предварительно":** fewer than 7 days of price history so far. History grows only while the app runs.
 - **Doppler:** phases are not told apart, so their discounts can be misleading.
 - **Your data:** `.env` next to the app holds your token in plain text. Do not share the folder.

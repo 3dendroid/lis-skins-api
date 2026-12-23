@@ -1,11 +1,12 @@
 """Watch list, price history and settings in one SQLite file."""
 
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, timedelta
 
-from .models import Watch
+from .models import Sale, Watch
 
 HISTORY_DAYS = 14
 
@@ -17,6 +18,8 @@ CREATE TABLE IF NOT EXISTS history (
     watch_id INTEGER NOT NULL, day TEXT NOT NULL, price REAL NOT NULL,
     PRIMARY KEY (watch_id, day));
 CREATE TABLE IF NOT EXISTS notified (listing_id INTEGER PRIMARY KEY, price REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS steam (
+    name TEXT PRIMARY KEY, loaded_at REAL NOT NULL, sales TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -82,6 +85,24 @@ class Store:
             "SELECT price FROM history WHERE watch_id = ? AND day >= ? AND day < ?",
             (watch_id, first.isoformat(), today.isoformat()))
         return [price for (price,) in rows]
+
+    def lows(self, watch_id: int, first: date) -> list[tuple[date, float]]:
+        """Lowest price of each recorded day, today included."""
+        rows = self._read(
+            "SELECT day, price FROM history WHERE watch_id = ? AND day >= ? ORDER BY day",
+            (watch_id, first.isoformat()))
+        return [(date.fromisoformat(day), price) for day, price in rows]
+
+    def steam_sales(self, name: str) -> tuple[float, list[Sale]] | None:
+        rows = self._read("SELECT loaded_at, sales FROM steam WHERE name = ?", (name,))
+        if not rows:
+            return None
+        loaded_at, sales = rows[0]
+        return loaded_at, [Sale(date.fromisoformat(d), p, c) for d, p, c in json.loads(sales)]
+
+    def save_steam_sales(self, name: str, loaded_at: float, sales: list[Sale]) -> None:
+        data = json.dumps([(s.day.isoformat(), s.price, s.count) for s in sales])
+        self._write("INSERT OR REPLACE INTO steam VALUES (?, ?, ?)", (name, loaded_at, data))
 
     def claim_notifications(self, listings: list[tuple[int, float]]) -> list[bool]:
         """For each (listing id, price): True if not announced yet, or cheaper than it was."""

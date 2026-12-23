@@ -1,5 +1,7 @@
-from skin_watcher.models import Listing, Reference, Watch
-from skin_watcher.scoring import find_offers, reference_price
+from datetime import date, timedelta
+
+from skin_watcher.models import Listing, Reference, Sale, Watch
+from skin_watcher.scoring import find_offers, reference_price, steam_price
 
 W = Watch(1, "AK", max_price=100)
 WF = Watch(1, "AK", max_price=100, max_float=0.20)
@@ -73,3 +75,34 @@ def test_close_discounts_are_ordered_by_float():
 def test_missing_float_is_last_among_close_discounts():
     offers = find_offers(W, [lot(80, None), lot(81, 0.3)], Reference(100, False))
     assert [o.listing.price for o in offers] == [81, 80]
+
+
+TODAY = date(2026, 12, 23)
+
+
+def sale(days_ago, price, count=1):
+    return Sale(TODAY - timedelta(days=days_ago), price, count)
+
+
+def test_steam_price_is_the_weekly_median_of_purchases():
+    assert steam_price([sale(1, 30, 1), sale(2, 40, 4), sale(20, 99, 50)], TODAY) == 40
+
+
+def test_steam_price_falls_back_to_thirty_days():
+    sales = [sale(1, 10, 4), sale(20, 50, 6), sale(40, 99, 50)]
+    assert steam_price(sales, TODAY) == 50
+
+
+def test_steam_price_needs_five_purchases():
+    assert steam_price([sale(1, 10, 2), sale(20, 50, 2)], TODAY) is None
+    assert steam_price([], TODAY) is None
+
+
+def test_steam_price_lowers_the_reference():
+    assert reference_price(W, 47.65, [], [], 33) == Reference(33, True)
+    assert reference_price(W, 30, [25] * 7, [], 33) == Reference(25, False)
+    assert reference_price(W, None, [], [], 33) == Reference(33, True)
+
+
+def test_float_watch_ignores_steam():
+    assert reference_price(WF, 30, [41] * 7, [], 10) == Reference(41, False)

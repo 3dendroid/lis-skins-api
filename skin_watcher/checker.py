@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from .api import ApiError, AuthError, RateLimited
-from .models import Listing, Offer, Watch
-from .scoring import find_offers, float_matches, reference_price
+from .models import Listing, Offer, Reference, Watch
+from .scoring import find_offers, float_matches, reference_price, steam_price
 
 MAX_INTERVAL = 60 * 60
 
@@ -16,6 +16,7 @@ class WatchResult:
     offers: list[Offer] = field(default_factory=list)
     lowest: Listing | None = None
     error: str | None = None
+    reference: Reference | None = None
 
 
 @dataclass
@@ -27,8 +28,8 @@ class CheckResult:
 
 
 class Checker:
-    def __init__(self, store, lis, skinport):
-        self._store, self._lis, self._skinport = store, lis, skinport
+    def __init__(self, store, lis, skinport, steam):
+        self._store, self._lis, self._skinport, self._steam = store, lis, skinport, steam
 
     def run(self, today: date) -> CheckResult:
         check = CheckResult()
@@ -66,17 +67,21 @@ class Checker:
         if lowest:
             self._store.record_min(watch, today, lowest.price)
 
-        skinport_min = None
+        skinport_min = steam = None
         if watch.max_float is None:
             try:
                 skinport_min = self._skinport.min_price(watch.name)
             except ApiError as error:
                 check.warning = str(error)
+            try:
+                steam = steam_price(self._steam.sales(watch.name), today)
+            except ApiError as error:
+                check.warning = check.warning or str(error)
 
         history = self._store.daily_minima(watch.id, today)
-        offers = find_offers(watch, listings,
-                             reference_price(watch, skinport_min, history, listings))
-        return WatchResult(watch, offers, lowest)
+        reference = reference_price(watch, skinport_min, history, listings, steam)
+        offers = find_offers(watch, listings, reference)
+        return WatchResult(watch, offers, lowest, reference=reference)
 
 
 def next_interval(base: int, current: int, result: CheckResult) -> int:

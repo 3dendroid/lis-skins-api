@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import date
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,14 @@ class Listing:
     price: float
     float_value: float | None
     unlock_at: str | None
+
+
+@dataclass(frozen=True)
+class Sale:
+    """Steam sales of one day."""
+    day: date
+    price: float
+    count: int
 
 
 @dataclass(frozen=True)
