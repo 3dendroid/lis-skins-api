@@ -10,12 +10,13 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 from skin_watcher import images, ui
 from skin_watcher.api import ApiError, AuthError
 from skin_watcher.checker import CheckResult, WatchResult
-from skin_watcher.models import Listing, Offer, Reference, Sale, Watch
+from skin_watcher.models import Listing, Offer, Quote, Reference, Sale, Watch
 from skin_watcher.price_chart import PriceChart
 from skin_watcher.storage import Store
 from skin_watcher.ui import MainWindow, WatchDialog, run_in_background
 
 NAME = "AK-47 | Redline (Field-Tested)"
+OTHER = "AK-47 | Fire Serpent (Minimal Wear)"
 
 
 @pytest.fixture(scope="session")
@@ -26,18 +27,24 @@ def app():
 class FakeServices:
     def __init__(self):
         self.token, self.result, self.token_error = "t", CheckResult(), None
-        self.steam_error = None
+        self.steam_error = self.quote_error = None
+        self.quotes = {OTHER: Quote(980.2, 130)}
+
+    def quote(self, name):
+        if self.quote_error:
+            raise self.quote_error
+        return self.quotes.get(name)
 
     def steam_sales(self, name):
         if self.steam_error:
             raise self.steam_error
-        return [Sale(date.today(), 40, 3)]
+        return [Sale(date.today(), 40, 5)]
 
     def has_token(self):
         return bool(self.token)
 
     def names(self):
-        return [NAME]
+        return [NAME, OTHER]
 
     def check(self):
         if isinstance(self.result, Exception):
@@ -320,7 +327,7 @@ def test_rate_limit_slows_checks_down(setup):
 
 def test_chart_shows_the_selected_skin(setup):
     window, store, services, runner, watch = setup
-    assert window.chart.sales == [Sale(date.today(), 40, 3)]
+    assert window.chart.sales == [Sale(date.today(), 40, 5)]
     store.record_min(watch, date.today(), 41.17)
     check(window, services, runner, CheckResult())
     assert window.chart.lows == [(date.today(), 41.17)]
@@ -331,7 +338,7 @@ def test_chart_shows_the_selected_skin(setup):
     window.select(other)
     assert window.chart.sales == []
     runner.finish()
-    assert window.chart.sales == [Sale(date.today(), 40, 3)]
+    assert window.chart.sales == [Sale(date.today(), 40, 5)]
     assert window.chart.max_price == 5
 
 
@@ -346,7 +353,7 @@ def test_chart_ignores_an_answer_for_another_skin(setup):
     runner.finish()
     runner.jobs = [(lambda: [Sale(date.today(), 1, 1)], *late[-1][1:])]
     runner.finish()
-    assert window.chart.sales == [Sale(date.today(), 40, 3)]
+    assert window.chart.sales == [Sale(date.today(), 40, 5)]
 
 
 def test_chart_explains_missing_steam_prices(setup):
@@ -359,7 +366,7 @@ def test_chart_explains_missing_steam_prices(setup):
     assert "Steam: нет связи" in text(window)
 
 
-def test_chart_is_hidden_without_skins(setup):
+def test_skin_card_is_hidden_without_skins(setup):
     window, _, _, _, watch = setup
     assert window.chart.isVisibleTo(window)
     window.delete_watch(watch)
@@ -385,23 +392,96 @@ def test_chart_draws_any_amount_of_data(app, sales, lows):
     assert not chart.grab().isNull()
 
 
-def test_dialog_accepts_only_known_names(app):
-    dialog = WatchDialog([NAME])
+def test_search_shows_price_and_chart_without_any_conditions(setup):
+    window, store, services, runner, _ = setup
+    store.record_market(date.today() - timedelta(days=1), {OTHER: 990})
+    window.search.setText("serpent")
+    window.search.textEdited.emit("serpent")
+    assert window.suggestions() == [OTHER]
+    window.search.returnPressed.emit()
+    runner.finish()
+    assert OTHER in text(window)
+    assert "LIS-SKINS от $980.20, лотов: 130" in text(window)
+    assert "Steam, последние продажи $40.00" in text(window)
+    assert window.chart.sales == [Sale(date.today(), 40, 5)]
+    assert window.chart.lows == [(date.today() - timedelta(days=1), 990), (date.today(), 980.2)]
+    assert window.chart.max_price is None
+    assert window.follow.isVisibleTo(window)
+    assert len(store.watches()) == 1
+
+
+def test_search_result_stays_after_a_check(setup):
+    window, _, services, runner, _ = setup
+    window.show_skin(OTHER)
+    runner.finish()
+    check(window, services, runner, CheckResult())
+    assert "LIS-SKINS от $980.20" in text(window)
+
+
+def test_search_result_that_is_not_on_sale(setup):
+    window, _, services, runner, _ = setup
+    services.quotes = {}
+    window.show_skin(OTHER)
+    runner.finish()
+    assert "сейчас нет в продаже на LIS-SKINS" in text(window)
+
+
+def test_search_result_when_the_price_does_not_load(setup):
+    window, _, services, runner, _ = setup
+    services.quote_error = ApiError("LIS-SKINS: нет связи")
+    window.show_skin(OTHER)
+    runner.finish()
+    assert "LIS-SKINS: нет связи" in text(window)
+    assert window.chart.sales == [Sale(date.today(), 40, 5)]
+
+
+def test_late_price_of_another_skin_is_ignored(setup):
+    window, _, services, runner, watch = setup
+    window.show_skin(OTHER)
+    late, runner.jobs = runner.jobs, []
+    window.select(watch)
+    runner.finish()
+    runner.jobs = late
+    runner.finish()
+    assert "$980.20" not in text(window)
+
+
+def test_unknown_search_text_changes_nothing(setup):
+    window, _, _, runner, watch = setup
+    window.search.setText("zzz")
+    window.search.textEdited.emit("zzz")
+    window.search.returnPressed.emit()
+    assert "ничего не нашлось" in window.status_text()
+    assert NAME in text(window)
+
+
+def test_following_a_found_skin_adds_it_to_the_list(setup, monkeypatch):
+    window, store, _, runner, _ = setup
+    monkeypatch.setattr(WatchDialog, "exec", lambda self: True)
+    window.show_skin(OTHER)
+    runner.finish()
+    window.follow.click()
+    added = store.watches()[-1]
+    assert (added.name, added.max_price, added.max_float) == (OTHER, 980.2, None)
+    assert not window.follow.isVisibleTo(window)
+    assert window.chart.max_price == 980.2
+
+
+def test_dialog_warns_about_a_price_far_below_the_market(app):
+    dialog = WatchDialog(Watch(None, NAME, 980.2), Quote(980.2, 130))
+    assert not dialog.warning.isVisibleTo(dialog)
     assert dialog.discount.value() == 10
-    dialog.name.setText("AK-47 Redline")
-    assert not dialog.ok.isEnabled()
-    dialog.name.setText(NAME)
-    dialog.max_price.setValue(26)
-    assert dialog.ok.isEnabled()
-    assert dialog.watch() == Watch(None, NAME, 26, None, 0.10)
+    dialog.max_price.setValue(10)
+    assert dialog.warning.isVisibleTo(dialog)
+    assert "$980.20" in dialog.warning.text()
     dialog.use_float.setChecked(True)
     dialog.max_float.setValue(0.2)
-    assert dialog.watch().max_float == 0.2
+    assert dialog.watch() == Watch(None, NAME, 10, 0.2, 0.10)
 
 
 def test_dialog_keeps_values_of_an_edited_watch(app):
     watch = Watch(5, NAME, 26, 0.2, 0.15)
-    assert WatchDialog([], watch).watch() == watch
+    assert WatchDialog(watch, None).watch() == watch
 
 
 def test_image_url():
@@ -422,3 +502,10 @@ def test_background_job_reports_in_the_main_thread(app):
     worker, receiver = seen[0]
     assert worker is not threading.main_thread()
     assert receiver is threading.main_thread()
+
+
+def test_chart_without_a_limit(app):
+    chart = PriceChart()
+    chart.show_prices([Sale(date.today(), 40, 3)], [], None, date.today())
+    chart.resize(600, 240)
+    assert not chart.grab().isNull()

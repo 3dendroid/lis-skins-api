@@ -26,13 +26,13 @@ class PriceChart(QWidget):
         super().__init__()
         self.sales: list[Sale] = []
         self.lows: list[tuple[date, float]] = []
-        self.max_price = 0.0
+        self.max_price: float | None = None
         self._today = date.today()
         self._hover: date | None = None
         self.setMouseTracking(True)
 
     def show_prices(self, sales: list[Sale], lows: list[tuple[date, float]],
-                    max_price: float, today: date) -> None:
+                    max_price: float | None, today: date) -> None:
         self.sales, self.lows, self.max_price, self._today = sales, lows, max_price, today
         self.update()
 
@@ -50,7 +50,7 @@ class PriceChart(QWidget):
         """Lowest and highest price on the axis, and whether the user's limit fits there."""
         prices = [s.price for s in self.sales] + [price for _, price in self.lows]
         low, high = min(prices), max(prices)
-        shown = low / 1.5 <= self.max_price <= high * 1.5
+        shown = self.max_price is not None and low / 1.5 <= self.max_price <= high * 1.5
         if shown:
             low, high = min(low, self.max_price), max(high, self.max_price)
         margin = (high - low) * 0.08 or high * 0.05
@@ -90,13 +90,14 @@ class PriceChart(QWidget):
 
     def _draw_legend(self, painter: QPainter, limit_shown: bool) -> None:
         x = self._plot().left()
-        limit = f"ваш максимум ${self.max_price:.2f}"
-        if not limit_shown:
-            limit += " (вне графика)"
-        for color, style, text in (
-                (STEAM, Qt.PenStyle.SolidLine, "продажи в Steam"),
-                (LIS, Qt.PenStyle.SolidLine, "минимум на LIS-SKINS"),
-                (MUTED, Qt.PenStyle.DashLine, limit)):
+        entries = [(STEAM, Qt.PenStyle.SolidLine, "продажи в Steam"),
+                   (LIS, Qt.PenStyle.SolidLine, "минимум на LIS-SKINS")]
+        if self.max_price is not None:
+            limit = f"ваш максимум ${self.max_price:.2f}"
+            if not limit_shown:
+                limit += " (вне графика)"
+            entries.append((MUTED, Qt.PenStyle.DashLine, limit))
+        for color, style, text in entries:
             painter.setPen(QPen(color, 2, style))
             painter.drawLine(QPointF(x, 10), QPointF(x + 18, 10))
             painter.setPen(MUTED)

@@ -1,11 +1,13 @@
 import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
 from PySide6.QtWidgets import QApplication, QWidget
 
 from skin_watcher import __main__ as main
-from skin_watcher.models import Listing, Offer, Reference, Watch
+from skin_watcher.api import ApiError
+from skin_watcher.models import Listing, Offer, Quote, Reference, Watch
 
 NAME = "AK-47 | Redline (Field-Tested)"
 
@@ -90,3 +92,44 @@ def test_token_is_kept_in_env_file(tmp_path):
     assert services.has_token()
     assert main.Services(tmp_path, None).token == "abc'1"
     assert "LIS_SKINS_API_TOKEN" in (tmp_path / ".env").read_text()
+
+
+class FakePrices:
+    def __init__(self, reply):
+        self.reply = reply
+
+    def quotes(self):
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+@pytest.fixture
+def services(tmp_path):
+    from skin_watcher.storage import Store
+    services = main.Services(tmp_path, Store(tmp_path / "t.db"))
+    services.token = "t"
+    services._skinport.names = lambda: ["Only on Skinport"]
+    return services
+
+
+def test_names_come_from_both_sites(services):
+    services._prices = FakePrices({NAME: Quote(25, 3)})
+    assert services.names() == [NAME, "Only on Skinport"]
+    services._prices = FakePrices(ApiError("x"))
+    assert services.names() == ["Only on Skinport"]
+
+
+def test_every_check_records_prices_of_all_skins_but_not_stickers(services):
+    services._prices = FakePrices(
+        {NAME: Quote(25, 3), "★ Karambit": Quote(900, 1), "Sticker | X": Quote(1, 1)})
+    services.check()
+    store, first = services._store, date.today()
+    assert store.market_lows(NAME, first) == [(first, 25)]
+    assert store.market_lows("★ Karambit", first) == [(first, 900)]
+    assert store.market_lows("Sticker | X", first) == []
+
+
+def test_check_works_without_the_price_list(services):
+    services._prices = FakePrices(ApiError("x"))
+    assert services.check().results == []

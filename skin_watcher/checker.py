@@ -78,7 +78,7 @@ class Checker:
             except ApiError as error:
                 check.warning = check.warning or str(error)
 
-        history = self._store.daily_minima(watch.id, today)
+        history = self._store.daily_minima(watch, today)
         reference = reference_price(watch, skinport_min, history, listings, steam)
         offers = find_offers(watch, listings, reference)
         return WatchResult(watch, offers, lowest, reference=reference)

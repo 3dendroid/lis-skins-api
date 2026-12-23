@@ -4,7 +4,7 @@ import threading
 from datetime import date, datetime, timedelta
 
 import shiboken6
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QStringListModel, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QPalette, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
@@ -15,8 +15,10 @@ from PySide6.QtWidgets import (
 from .api import AuthError, market_url
 from .checker import CheckResult, WatchResult, next_interval
 from .images import image_url
-from .models import Offer, Sale, Watch
+from .models import Offer, Quote, Sale, Watch
 from .price_chart import DAYS, PriceChart
+from .scoring import steam_price
+from .search import find
 
 OFFERS_PER_SKIN = 5
 DEFAULT_INTERVAL = "5"
@@ -159,56 +161,58 @@ class ImageLoader(QObject):
 
 
 class WatchDialog(QDialog):
-    def __init__(self, names: list[str], watch: Watch | None = None, parent=None):
+    """Conditions for a notification."""
+
+    def __init__(self, watch: Watch, quote: Quote | None, parent=None):
         super().__init__(parent)
-        self._names, self._watch = set(names), watch
-        self.setWindowTitle("Изменить скин" if watch else "Добавить скин")
-        self.setMinimumWidth(460)
+        self._watch, self._quote = watch, quote
+        self.setWindowTitle("Когда сообщить о скине")
+        self.setMinimumWidth(480)
 
-        self.name = QLineEdit()
-        self.name.setPlaceholderText("Начните вводить, например Redline")
-        completer = QCompleter(names, self)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        self.name.setCompleter(completer)
-
-        self.max_price = QDoubleSpinBox(minimum=0.01, maximum=100000, prefix="$", value=10)
+        self.max_price = QDoubleSpinBox(minimum=0.01, maximum=100000, prefix="$",
+                                        value=watch.max_price)
         self.use_float = QCheckBox("Ограничить float")
         self.max_float = QDoubleSpinBox(decimals=3, maximum=1, singleStep=0.01, value=0.15)
         self.max_float.setEnabled(False)
         self.use_float.toggled.connect(self.max_float.setEnabled)
-        self.discount = QSpinBox(minimum=1, maximum=90, suffix="%", value=10)
+        if watch.max_float is not None:
+            self.use_float.setChecked(True)
+            self.max_float.setValue(watch.max_float)
+        self.discount = QSpinBox(minimum=1, maximum=90, suffix="%",
+                                 value=round(watch.min_discount * 100))
+        self.warning = label("", "warning")
+        self.max_price.valueChanged.connect(self._warn)
 
         buttons = QDialogButtonBox()
-        self.ok = buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
         form = QFormLayout(self)
-        form.addRow("Скин", self.name)
+        form.addRow(label(watch.name, "name"))
+        if quote:
+            form.addRow(label(f"Сейчас на LIS-SKINS от ${quote.price:.2f}", "muted"))
         form.addRow("Цена не выше", self.max_price)
-        form.addRow(self.use_float, self.max_float)
+        form.addRow("", label("Больше этой суммы вы не готовы заплатить", "muted"))
         form.addRow("Скидка не меньше", self.discount)
+        form.addRow("", label("На сколько лот должен быть дешевле рынка", "muted"))
+        form.addRow(self.use_float, self.max_float)
+        form.addRow("", label("Чем меньше float, тем меньше износ", "muted"))
+        form.addRow(self.warning)
         form.addRow(buttons)
+        self._warn()
 
-        self.name.textChanged.connect(self._validate)
-        if watch:
-            self.name.setText(watch.name)
-            self.name.setReadOnly(True)
-            self.max_price.setValue(watch.max_price)
-            self.use_float.setChecked(watch.max_float is not None)
-            if watch.max_float is not None:
-                self.max_float.setValue(watch.max_float)
-            self.discount.setValue(round(watch.min_discount * 100))
-        self._validate()
-
-    def _validate(self) -> None:
-        self.ok.setEnabled(self._watch is not None or self.name.text() in self._names)
+    def _warn(self) -> None:
+        far = self._quote is not None and self.max_price.value() < self._quote.price / 2
+        self.warning.setVisible(far)
+        if far:
+            self.warning.setText(
+                f"Скин стоит от ${self._quote.price:.2f}, за такую цену лотов не найдётся")
+        self.adjustSize()
 
     def watch(self) -> Watch:
-        return Watch(self._watch.id if self._watch else None, self.name.text(),
-                     self.max_price.value(),
+        return Watch(self._watch.id, self._watch.name, self.max_price.value(),
                      self.max_float.value() if self.use_float.isChecked() else None,
                      self.discount.value() / 100)
 
@@ -248,7 +252,10 @@ class MainWindow(QMainWindow):
         self._token_changed = False
         self._results: dict[int, WatchResult] = {}
         self._outdated: set[int] = set()
-        self._chart_name: str | None = None
+        # The skin in the lower card: found by search or selected in the list.
+        self._skin: str | None = None
+        self._found = False
+        self._quote: Quote | None = None
         self._sales: list[Sale] = []
         self._images = ImageLoader(self)
         self._base = self._interval = self._base_interval()
@@ -256,7 +263,7 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self._scheduled_check)
 
         self.setWindowTitle("Монитор скинов LIS-SKINS")
-        self.resize(1060, 740)
+        self.resize(1100, 820)
         self._build()
         self._show_watches()
         self._show_results()
@@ -271,20 +278,30 @@ class MainWindow(QMainWindow):
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._list.itemDoubleClicked.connect(self._edit_selected)
         self._list.itemSelectionChanged.connect(self._selection_changed)
-        add = QPushButton("Добавить", objectName="primary")
-        add.clicked.connect(self._add)
         self._edit = QPushButton("Изменить")
         self._edit.clicked.connect(self._edit_selected)
         self._delete = QPushButton("Удалить")
         self._delete.clicked.connect(self._delete_selected)
         buttons = QHBoxLayout()
-        for button in (add, self._edit, self._delete):
+        for button in (self._edit, self._delete):
             buttons.addWidget(button)
 
         left = QVBoxLayout()
         left.addWidget(label("Мои скины", "title"))
         left.addWidget(self._list)
         left.addLayout(buttons)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Найти скин, например fire serpent minimal")
+        self.search.setClearButtonEnabled(True)
+        self._found_names = QStringListModel(self)
+        completer = QCompleter(self._found_names, self)
+        completer.setCompletionMode(QCompleter.CompletionMode.UnfilteredPopupCompletion)
+        completer.setMaxVisibleItems(12)
+        self.search.setCompleter(completer)
+        self.search.textEdited.connect(self._suggest)
+        self.search.returnPressed.connect(self._search_entered)
+        completer.activated[str].connect(self.show_skin)
 
         self._title = label("", "title")
         self._check_button = QPushButton("Проверить сейчас")
@@ -312,24 +329,46 @@ class MainWindow(QMainWindow):
         right.addLayout(header)
         right.addWidget(self._banner)
         right.addWidget(self._scroll, 1)
-        right.addWidget(self._build_chart())
+        right.addWidget(self._build_skin_card())
 
+        columns = QHBoxLayout()
+        columns.addLayout(left, 1)
+        columns.addLayout(right, 2)
         root = QWidget()
-        layout = QHBoxLayout(root)
-        layout.addLayout(left, 1)
-        layout.addLayout(right, 2)
+        layout = QVBoxLayout(root)
+        layout.addWidget(self.search)
+        layout.addLayout(columns)
         self.setCentralWidget(root)
 
-    def _build_chart(self) -> QFrame:
-        self._chart_card = QFrame(objectName="card")
-        layout = QVBoxLayout(self._chart_card)
-        self._chart_title = label("", "name")
-        self._chart_note = label("", "warning")
+    def _build_skin_card(self) -> QFrame:
+        self._skin_card = QFrame(objectName="card")
+        self._skin_picture = label("", "muted")
+        self._skin_picture.setFixedSize(112, 84)
+        self._skin_picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._skin_title = label("", "name")
+        self._skin_price = label("", "name")
+        self._skin_steam = label("", "muted")
+        self._skin_note = label("", "warning")
+        details = QVBoxLayout()
+        for widget in (self._skin_title, self._skin_price, self._skin_steam, self._skin_note):
+            details.addWidget(widget)
+
+        self.follow = QPushButton("Следить", objectName="primary")
+        self.follow.clicked.connect(self._follow)
+        site = QPushButton("Открыть на LIS-SKINS")
+        site.clicked.connect(lambda: open_skin(self._skin))
+
+        row = QHBoxLayout()
+        row.addWidget(self._skin_picture)
+        row.addLayout(details, 1)
+        row.addWidget(site)
+        row.addWidget(self.follow)
         self.chart = PriceChart()
         self.chart.setFixedHeight(210)
-        for widget in (self._chart_title, self._chart_note, self.chart):
-            layout.addWidget(widget)
-        return self._chart_card
+        layout = QVBoxLayout(self._skin_card)
+        layout.addLayout(row)
+        layout.addWidget(self.chart)
+        return self._skin_card
 
     def closeEvent(self, event) -> None:
         """The app keeps watching from the tray."""
@@ -351,7 +390,7 @@ class MainWindow(QMainWindow):
             self._list.addItem(item)
             if selected and watch.id == selected.id:
                 self._list.setCurrentItem(item)
-        if self._list.count() and self._selected() is None:
+        if self._list.count() and self._selected() is None and not self._found:
             self._list.setCurrentRow(0)
         self._list.blockSignals(False)
         self._selection_changed()
@@ -364,42 +403,11 @@ class MainWindow(QMainWindow):
     def _selection_changed(self) -> None:
         self._update_buttons()
         watch = self._selected()
-        name = watch.name if watch else None
-        if name != self._chart_name:
-            self._chart_name, self._sales = name, []
-            self._chart_note.setText("")
-            if watch:
-                self._load_sales(name)
-        self._draw_chart()
-
-    def _load_sales(self, name: str) -> None:
-        def loaded(sales):
-            if name == self._chart_name:
-                self._sales = sales
-                self._chart_note.setText("")
-                self._draw_chart()
-
-        def failed(error):
-            if name == self._chart_name:
-                self._chart_note.setText(str(error))
-                self._draw_chart()
-
-        if not self._sales:
-            self._chart_note.setText("Загружаю продажи Steam…")
-        self._run(lambda: self._services.steam_sales(name), loaded, failed)
-
-    def _draw_chart(self) -> None:
-        watch = self._selected()
-        self._chart_card.setVisible(watch is not None)
-        if watch is None:
-            return
-        limit = "" if watch.max_float is None else (
-            f" (LIS-SKINS с float до {watch.max_float:g}, Steam с любым)")
-        self._chart_title.setText(watch.name + limit)
-        self._chart_note.setVisible(bool(self._chart_note.text()))
-        today = date.today()
-        lows = self._store.lows(watch.id, today - timedelta(days=DAYS))
-        self.chart.show_prices(self._sales, lows, watch.max_price, today)
+        if watch:
+            self._found = False
+            self._show(watch.name)
+        elif not self._found:
+            self._show(None)
 
     def _selected(self) -> Watch | None:
         items = self._list.selectedItems()
@@ -409,6 +417,8 @@ class MainWindow(QMainWindow):
         for button in (self._edit, self._delete):
             button.setEnabled(self._selected() is not None)
 
+    # Search
+
     def _load_names(self) -> None:
         if not self._loading_names:
             self._loading_names = True
@@ -417,25 +427,113 @@ class MainWindow(QMainWindow):
     def _names_loaded(self, names: list[str]) -> None:
         self._loading_names = False
         self._names = names
+        self._suggest(self.search.text())
 
     def _names_failed(self, error: Exception) -> None:
         self._loading_names = False
         self.statusBar().showMessage(f"Список скинов не загрузился. {error}")
 
-    def _add(self) -> None:
+    def _suggest(self, text: str) -> None:
         if not self._names:
             self._load_names()
-            self.statusBar().showMessage(
-                "Список скинов загружается, попробуйте через несколько секунд")
-            return
-        dialog = WatchDialog(self._names, parent=self)
+        self._found_names.setStringList(find(text, self._names))
+
+    def suggestions(self) -> list[str]:
+        return self._found_names.stringList()
+
+    def _search_entered(self) -> None:
+        names = find(self.search.text(), self._names)
+        if names:
+            self.show_skin(names[0])
+        elif not self._names:
+            self.statusBar().showMessage("Список скинов ещё загружается")
+        elif self.search.text().strip():
+            self.statusBar().showMessage("По этому запросу ничего не нашлось")
+
+    def show_skin(self, name: str) -> None:
+        """Price and chart of any skin, whether it is watched or not."""
+        self._found = True
+        self._list.blockSignals(True)
+        self._list.clearSelection()
+        self._list.setCurrentRow(-1)
+        self._list.blockSignals(False)
+        self._update_buttons()
+        self._show(name)
+
+    def _follow(self) -> None:
+        price = self._quote.price if self._quote else 10
+        dialog = WatchDialog(Watch(None, self._skin, price), self._quote, self)
         if dialog.exec():
+            self._found = False
             self.save_watch(dialog.watch())
+
+    # Skin card
+
+    def _show(self, name: str | None) -> None:
+        if name != self._skin:
+            self._skin, self._quote, self._sales = name, None, []
+            self._skin_note.setText("")
+            self._skin_price.setText("Загружаю цену…")
+            self._skin_picture.clear()
+            if name:
+                self._images.load(name, self._skin_picture)
+                self._load_skin()
+        self._draw_skin()
+
+    def _load_skin(self) -> None:
+        name = self._skin
+
+        def for_this_skin(action):
+            def react(value):
+                if name == self._skin:
+                    action(value)
+                    self._draw_skin()
+            return react
+
+        def priced(quote):
+            self._quote = quote
+            self._skin_price.setText(
+                f"LIS-SKINS от ${quote.price:.2f}, лотов: {quote.count}" if quote
+                else "сейчас нет в продаже на LIS-SKINS")
+
+        def sold(sales):
+            self._sales = sales
+            self._skin_note.setText("")
+
+        self._run(lambda: self._services.quote(name), for_this_skin(priced),
+                  for_this_skin(lambda error: self._skin_price.setText(str(error))))
+        self._run(lambda: self._services.steam_sales(name), for_this_skin(sold),
+                  for_this_skin(lambda error: self._skin_note.setText(str(error))))
+
+    def _draw_skin(self) -> None:
+        self._skin_card.setVisible(self._skin is not None)
+        if self._skin is None:
+            return
+        watch, today = self._selected(), date.today()
+        first = today - timedelta(days=DAYS)
+        lows = dict(self._store.lows(watch, first) if watch
+                    else self._store.market_lows(self._skin, first))
+        if self._quote and not (watch and watch.max_float is not None):
+            lows[today] = min(self._quote.price, lows.get(today, self._quote.price))
+
+        limited = watch and watch.max_float is not None
+        self._skin_title.setText(self._skin + (
+            f" (LIS-SKINS на графике с float до {watch.max_float:g})" if limited else ""))
+        recent = steam_price(self._sales, today)
+        last = recent or (self._sales[-1].price if self._sales else None)
+        self._skin_steam.setText(f"Steam, последние продажи ${last:.2f}" if last else "")
+        for widget in (self._skin_steam, self._skin_note):
+            widget.setVisible(bool(widget.text()))
+        self.follow.setVisible(watch is None)
+        self.chart.show_prices(self._sales, sorted(lows.items()),
+                               watch.max_price if watch else None, today)
+
+    # Changing the watch list
 
     def _edit_selected(self) -> None:
         watch = self._selected()
         if watch:
-            dialog = WatchDialog(self._names, watch, self)
+            dialog = WatchDialog(watch, self._quote, self)
             if dialog.exec():
                 self.save_watch(dialog.watch())
 
@@ -447,8 +545,10 @@ class MainWindow(QMainWindow):
             self.delete_watch(watch)
 
     def save_watch(self, watch: Watch) -> None:
-        self._store.save_watch(watch)
+        saved = self._store.save_watch(watch)
         self._watches_changed()
+        if watch.id is None:
+            self.select(saved)
         self._request_check()
 
     def delete_watch(self, watch: Watch) -> None:
@@ -541,9 +641,9 @@ class MainWindow(QMainWindow):
         self._outdated = set(self._results) - answered
         self._drop_old_results()
         self._show_results()
-        if self._chart_name:
-            self._load_sales(self._chart_name)  # cached, so usually instant
-        self._draw_chart()
+        if self._skin:
+            self._load_skin()  # mostly cached
+        self._draw_skin()
 
         watches = self._store.watches()
         offers = [o for r in check.results if r.watch in watches
@@ -611,8 +711,8 @@ class MainWindow(QMainWindow):
         content = QWidget()
         layout = QVBoxLayout(content)
         if not self._store.watches():
-            layout.addWidget(label("Добавьте скин, и программа начнёт следить за его ценой",
-                                   "muted"))
+            layout.addWidget(label("Найдите скин в поиске и нажмите «Следить», "
+                                   "чтобы получать уведомления", "muted"))
         elif results and not found:
             layout.addWidget(label("Выгодных лотов нет", "name"))
         for result in found:
@@ -671,4 +771,8 @@ class MainWindow(QMainWindow):
 
 
 def open_listing(offer: Offer) -> None:
-    QDesktopServices.openUrl(QUrl(market_url(offer.listing.name)))
+    open_skin(offer.listing.name)
+
+
+def open_skin(name: str) -> None:
+    QDesktopServices.openUrl(QUrl(market_url(name)))
