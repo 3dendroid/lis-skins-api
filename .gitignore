@@ -1,0 +1,9 @@
+.env
+*.db
+__pycache__/
+.pytest_cache/
+build/
+dist/
+search_results/
+.superpowers/
+skin_watcher.lock

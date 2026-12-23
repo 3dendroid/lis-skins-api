@@ -14,6 +14,28 @@ The project is available in two versions:
 
 ---
 
+## 👀 Skin Watcher (Windows app)
+
+Watches the skins you choose and notifies you when a listing is cheaper than the market. It never buys anything: "Открыть" opens the skin page on LIS-SKINS.
+
+1. Open the latest successful run on the **Actions** tab, download the `SkinWatcher` artifact and unzip it into its own folder, for example in Documents.
+2. Start `SkinWatcher.exe`. Windows may warn about an unknown publisher because the file is not signed.
+3. Open "Настройки" and paste the API token from your LIS-SKINS profile.
+4. Press "Добавить", pick a skin and set the highest price, float and discount.
+
+Closing the window leaves the app in the tray; quit from the tray menu.
+
+- **Market price:** the lower of the Skinport minimum and the usual LIS-SKINS price. With a float limit, only LIS-SKINS listings within that limit are compared.
+- **"предварительно":** fewer than 7 days of price history so far. History grows only while the app runs.
+- **Doppler:** phases are not told apart, so their discounts can be misleading.
+- **Your data:** `.env` next to the app holds your token in plain text. Do not share the folder.
+
+Run from source with Python 3.12: `pip install -r requirements.txt`, then `python -m skin_watcher`. Tests: `pip install -r requirements-dev.txt`, then `pytest`.
+
+Skin pictures come from Steam; the name-to-picture map is built from [ByMykel/CSGO-API](https://github.com/ByMykel/CSGO-API) (MIT). Refresh it for new skins with `python tools/build_images.py`.
+
+---
+
 ## 🛠️ Setup and Installation
 
 ### 1. Cloning and Environment Preparation

@@ -1,0 +1,169 @@
+import pytest
+import requests
+
+from skin_watcher import api
+from skin_watcher.api import ApiError, AuthError, LisSkins, RateLimited, Skinport, market_url
+
+TOKEN = "secret-token"
+
+
+class Response:
+    def __init__(self, body=None, status=200, headers=None):
+        self.body, self.status_code, self.headers = body, status, headers or {}
+
+    def json(self):
+        if self.body is None:
+            raise requests.exceptions.JSONDecodeError("bad", "", 0)
+        return self.body
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """Answers requests.get with `server.reply` and remembers the calls."""
+    class Server:
+        reply = Response({"data": []})
+        calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+    server = Server()
+    server.calls = []
+    monkeypatch.setattr(api.requests, "get", server.get)
+    return server
+
+
+def lot(**changes):
+    return {"id": 7, "name": "AK", "price": 25.85, "unlock_at": None,
+            "item_float": "0.361084550619130", **changes}
+
+
+def test_search_asks_for_cheapest_lots(server):
+    LisSkins(TOKEN).search("AK", None)
+    url, kwargs = server.calls[0]
+    assert url == "https://api.lis-skins.com/v1/market/search"
+    assert kwargs["params"] == {"game": "csgo", "names[]": ["AK"], "sort_by": "lowest_price"}
+    assert kwargs["headers"]["Authorization"] == f"Bearer {TOKEN}"
+    assert kwargs["timeout"] == 15
+
+
+def test_search_sends_float_limit(server):
+    LisSkins(TOKEN).search("AK", 0.2)
+    assert server.calls[0][1]["params"]["float_to"] == 0.2
+
+
+def test_search_parses_lots(server):
+    server.reply = Response({"data": [lot(), lot(id=8, item_float=None)]})
+    first, second = LisSkins(TOKEN).search("AK", None)
+    assert (first.id, first.price, first.float_value) == (7, 25.85, 0.36108455061913)
+    assert second.float_value is None
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_rejected_token(server, status):
+    server.reply = Response({}, status)
+    with pytest.raises(AuthError):
+        LisSkins(TOKEN).search("AK", None)
+
+
+def test_rate_limit(server):
+    server.reply = Response({}, 429, {"retry-after": "30"})
+    with pytest.raises(RateLimited) as error:
+        LisSkins(TOKEN).search("AK", None)
+    assert error.value.retry_after == 30
+
+
+@pytest.mark.parametrize("reply", [
+    requests.Timeout(f"slow {TOKEN}"), Response({}, 500), Response(None), Response({"data": [{}]}),
+    Response([]),
+])
+def test_other_failures_are_api_errors_without_the_token(server, reply):
+    server.reply = reply
+    with pytest.raises(ApiError) as error:
+        LisSkins(TOKEN).search("AK", None)
+    assert TOKEN not in str(error.value)
+
+
+def test_token_is_checked_on_an_endpoint_that_requires_it(server):
+    LisSkins(TOKEN).check_token()
+    assert server.calls[0][0] == "https://api.lis-skins.com/v1/user/balance"
+    server.reply = Response({}, 401)
+    with pytest.raises(AuthError):
+        LisSkins(TOKEN).check_token()
+
+
+def price(name, value):
+    return {"market_hash_name": name, "min_price": value}
+
+
+def test_skinport_uses_lowest_known_version(server):
+    server.reply = Response([price("K", None), price("K", 900), price("K", 700), price("A", None)])
+    skinport = Skinport()
+    assert skinport.min_price("K") == 700
+    assert skinport.min_price("A") is None
+    assert skinport.min_price("unknown") is None
+    assert skinport.names() == ["A", "K"]
+
+
+def test_skinport_prices_are_cached_for_thirty_minutes(server):
+    now = [1000.0]
+    server.reply = Response([price("K", 900)])
+    skinport = Skinport(clock=lambda: now[0])
+    skinport.min_price("K")
+    now[0] += 29 * 60
+    skinport.min_price("K")
+    assert len(server.calls) == 1
+    server.reply = Response([price("K", 800)])
+    now[0] += 2 * 60
+    assert skinport.min_price("K") == 800
+
+
+def test_skinport_keeps_old_prices_when_refresh_fails(server):
+    now = [1000.0]
+    server.reply = Response([price("K", 900)])
+    skinport = Skinport(clock=lambda: now[0])
+    skinport.min_price("K")
+    now[0] += 31 * 60
+    server.reply = Response({}, 500)
+    assert skinport.min_price("K") == 900
+
+
+def test_skinport_prices_older_than_two_hours_are_not_used(server):
+    now = [1000.0]
+    server.reply = Response([price("K", 900)])
+    skinport = Skinport(clock=lambda: now[0])
+    skinport.min_price("K")
+    now[0] += 121 * 60
+    server.reply = Response({}, 500)
+    with pytest.raises(ApiError):
+        skinport.min_price("K")
+    assert skinport.names() == ["K"]
+
+
+def test_failed_skinport_is_not_asked_again_at_once(server):
+    now = [1000.0]
+    server.reply = Response({}, 429)
+    skinport = Skinport(clock=lambda: now[0])
+    for _ in range(3):
+        with pytest.raises(ApiError):
+            skinport.min_price("K")
+    assert len(server.calls) == 1
+    now[0] += 61
+    server.reply = Response([price("K", 900)])
+    assert skinport.min_price("K") == 900
+
+
+def test_market_url():
+    assert market_url("★ Butterfly Knife | Forest DDPAT (Field-Tested)") == (
+        "https://lis-skins.com/market/csgo/"
+        "%E2%98%85-butterfly-knife-forest-ddpat-field-tested/")
+
+
+def test_skinport_refusal_does_not_blame_the_token(server):
+    server.reply = Response({}, 403)
+    with pytest.raises(ApiError) as error:
+        Skinport().min_price("K")
+    assert "токен" not in str(error.value)

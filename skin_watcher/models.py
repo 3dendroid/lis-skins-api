@@ -1,0 +1,33 @@
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Watch:
+    id: int | None
+    name: str
+    max_price: float
+    max_float: float | None = None
+    min_discount: float = 0.10
+
+
+@dataclass(frozen=True)
+class Listing:
+    id: int
+    name: str
+    price: float
+    float_value: float | None
+    unlock_at: str | None
+
+
+@dataclass(frozen=True)
+class Reference:
+    price: float
+    preliminary: bool
+
+
+@dataclass(frozen=True)
+class Offer:
+    watch: Watch
+    listing: Listing
+    reference: Reference | None
+    discount: float | None
