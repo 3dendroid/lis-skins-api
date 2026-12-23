@@ -1,0 +1,264 @@
+import threading
+
+import pytest
+from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+
+from skin_watcher import images, ui
+from skin_watcher.api import ApiError, AuthError
+from skin_watcher.checker import CheckResult, WatchResult
+from skin_watcher.models import Listing, Offer, Reference, Watch
+from skin_watcher.storage import Store
+from skin_watcher.ui import MainWindow, WatchDialog, run_in_background
+
+NAME = "AK-47 | Redline (Field-Tested)"
+
+
+@pytest.fixture(scope="session")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+class FakeServices:
+    def __init__(self):
+        self.token, self.result, self.token_error = "t", CheckResult(), None
+
+    def has_token(self):
+        return bool(self.token)
+
+    def names(self):
+        return [NAME]
+
+    def check(self):
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+    def check_token(self, token):
+        if self.token_error:
+            raise self.token_error
+
+    def save_token(self, token):
+        self.token = token
+
+
+class Runner:
+    """Stands in for background threads: jobs run when the test says so."""
+    def __init__(self):
+        self.jobs = []
+
+    def __call__(self, job, on_done, on_fail):
+        self.jobs.append((job, on_done, on_fail))
+
+    def finish(self):
+        jobs, self.jobs = self.jobs, []
+        for job, on_done, on_fail in jobs:
+            try:
+                value = job()
+            except Exception as error:
+                on_fail(error)
+            else:
+                on_done(value)
+
+
+@pytest.fixture
+def setup(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(ui, "image_url", lambda name: None)
+    store = Store(tmp_path / "test.db")
+    watch = store.save_watch(Watch(None, NAME, 26, 0.2))
+    services, runner = FakeServices(), Runner()
+    window = MainWindow(store, services, run=runner)
+    runner.finish()
+    yield window, store, services, runner, watch
+    window.deleteLater()
+
+
+def offer(watch, price=24.10, market=29.50, preliminary=False, unlock=None, id=1):
+    return Offer(watch, Listing(id, NAME, price, 0.16, unlock),
+                 Reference(market, preliminary), 1 - price / market)
+
+
+def text(window):
+    return "\n".join(x.text() for x in window.findChildren(QLabel) if x.isVisibleTo(window))
+
+
+def check(window, services, runner, result):
+    services.result = result
+    window.start_check()
+    runner.finish()
+    QApplication.sendPostedEvents(None, 52)  # DeferredDelete: drop the replaced cards
+
+
+def test_offer_card(setup):
+    window, _, services, runner, watch = setup
+    check(window, services, runner, CheckResult([WatchResult(watch, [offer(watch)])]))
+    for part in (NAME, "$24.10", "рынок $29.50", "−18%", "float 0.16", "без блокировки"):
+        assert part in text(window)
+    assert "предварительно" not in text(window)
+
+
+def test_preliminary_and_locked_offer(setup):
+    window, _, services, runner, watch = setup
+    item = offer(watch, preliminary=True, unlock="2026-12-29T07:00:00.000000Z")
+    check(window, services, runner, CheckResult([WatchResult(watch, [item])]))
+    assert "предварительно" in text(window)
+    assert "блокировка до 29.12" in text(window)
+
+
+def test_offer_without_market_price(setup):
+    window, _, services, runner, watch = setup
+    item = Offer(watch, Listing(1, NAME, 24, 0.16, None), None, None)
+    check(window, services, runner, CheckResult([WatchResult(watch, [item])]))
+    assert "рыночная цена неизвестна" in text(window)
+
+
+def test_no_offers_shows_lowest_prices(setup):
+    window, _, services, runner, watch = setup
+    lowest = Listing(1, NAME, 41.17, 0.18, None)
+    check(window, services, runner, CheckResult([WatchResult(watch, [], lowest)]))
+    assert "Выгодных лотов нет" in text(window)
+    assert "сейчас от $41.17" in text(window)
+
+
+def test_many_offers_are_shortened(setup):
+    window, _, services, runner, watch = setup
+    items = [offer(watch, id=i) for i in range(12)]
+    check(window, services, runner, CheckResult([WatchResult(watch, items)]))
+    assert text(window).count("$24.10") == 5
+    assert "ещё 7" in text(window)
+
+
+def test_open_button(setup, monkeypatch):
+    window, _, services, runner, watch = setup
+    opened = []
+    monkeypatch.setattr(ui.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+    check(window, services, runner, CheckResult([WatchResult(watch, [offer(watch)])]))
+    next(b for b in window.findChildren(QPushButton) if b.text() == "Открыть").click()
+    assert opened == ["https://lis-skins.com/market/csgo/ak-47-redline-field-tested/"]
+
+
+@pytest.mark.parametrize("failure", [
+    lambda w: CheckResult([WatchResult(w, error="LIS-SKINS: нет связи")]),
+    lambda w: RuntimeError("boom"),
+])
+def test_failed_check_keeps_old_offers_as_outdated(setup, failure):
+    window, _, services, runner, watch = setup
+    check(window, services, runner, CheckResult([WatchResult(watch, [offer(watch)])]))
+    assert "устарело" not in text(window)
+    check(window, services, runner, failure(watch))
+    assert "$24.10" in text(window)
+    assert "устарело" in text(window)
+    assert "нет связи" in window.status_text() or "Ошибка" in window.status_text()
+    assert window.timer.isActive()
+
+
+def test_rejected_token_stops_checks_until_a_good_one(setup):
+    window, _, services, runner, _ = setup
+    check(window, services, runner, CheckResult(auth_failed=True))
+    assert not window.timer.isActive()
+    assert "токен" in text(window)
+
+    services.token_error = AuthError("x")
+    window.apply_token("bad")
+    runner.finish()
+    assert services.token == "t"
+    assert not window.timer.isActive()
+
+    services.token_error, services.result = None, CheckResult()
+    window.apply_token("good")
+    runner.finish()
+    runner.finish()
+    assert services.token == "good"
+    assert window.timer.isActive()
+
+
+def test_token_is_not_called_wrong_when_the_network_is_down(setup):
+    window, _, services, runner, _ = setup
+    services.token_error = ApiError("LIS-SKINS: нет связи")
+    window.apply_token("good")
+    runner.finish()
+    assert "нет связи" in window.status_text()
+
+
+def test_skin_deleted_during_a_check(setup):
+    window, store, services, runner, watch = setup
+    heard = []
+    window.notify.connect(heard.append)
+    item = offer(watch)
+    services.result = CheckResult([WatchResult(watch, [item])], [item])
+    window.start_check()
+    window.delete_watch(watch)
+    runner.finish()
+    assert heard == []
+    assert "$24.10" not in text(window)
+
+
+def test_check_does_not_start_twice(setup):
+    window, _, _, runner, _ = setup
+    window.start_check()
+    window.start_check()
+    assert len(runner.jobs) == 1
+
+
+def test_list_changed_during_a_check_is_checked_again(setup):
+    window, _, _, runner, _ = setup
+    window.start_check()
+    window.save_watch(Watch(None, NAME, 10))
+    runner.finish()
+    assert len(runner.jobs) == 1
+
+
+def test_new_offers_are_announced_together(setup):
+    window, _, services, runner, watch = setup
+    heard = []
+    window.notify.connect(heard.append)
+    items = [offer(watch), offer(watch, id=2)]
+    check(window, services, runner, CheckResult([WatchResult(watch, items)], items))
+    assert heard == [items]
+
+
+def test_rate_limit_slows_checks_down(setup):
+    window, _, services, runner, _ = setup
+    check(window, services, runner, CheckResult(rate_limited=True))
+    assert window.timer.interval() == 600_000
+    check(window, services, runner, CheckResult())
+    assert window.timer.interval() == 300_000
+
+
+def test_dialog_accepts_only_known_names(app):
+    dialog = WatchDialog([NAME])
+    assert dialog.discount.value() == 10
+    dialog.name.setText("AK-47 Redline")
+    assert not dialog.ok.isEnabled()
+    dialog.name.setText(NAME)
+    dialog.max_price.setValue(26)
+    assert dialog.ok.isEnabled()
+    assert dialog.watch() == Watch(None, NAME, 26, None, 0.10)
+    dialog.use_float.setChecked(True)
+    dialog.max_float.setValue(0.2)
+    assert dialog.watch().max_float == 0.2
+
+
+def test_dialog_keeps_values_of_an_edited_watch(app):
+    watch = Watch(5, NAME, 26, 0.2, 0.15)
+    assert WatchDialog([], watch).watch() == watch
+
+
+def test_image_url():
+    assert images.image_url(NAME).startswith("https://community.akamai.steamstatic.com/")
+    assert images.image_url("Unknown") is None
+
+
+def test_background_job_reports_in_the_main_thread(app):
+    loop, seen = QEventLoop(), []
+
+    def done(value):
+        seen.append((value, threading.current_thread()))
+        loop.quit()
+
+    run_in_background(threading.current_thread, done, done)
+    QTimer.singleShot(5000, loop.quit)
+    loop.exec()
+    worker, receiver = seen[0]
+    assert worker is not threading.main_thread()
+    assert receiver is threading.main_thread()
