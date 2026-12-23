@@ -29,13 +29,13 @@ class RateLimited(ApiError):
         self.retry_after = retry_after
 
 
-def _get(site: str, url: str, **kwargs):
+def _get(site: str, url: str, headers: dict, params: dict | None = None):
     # `from None`: request errors may quote headers and URLs, keep them out of messages.
     try:
-        response = requests.get(url, timeout=TIMEOUT, **kwargs)
+        response = requests.get(url, headers=headers, params=params, timeout=TIMEOUT)
     except requests.RequestException:
         raise ApiError(f"{site}: нет связи") from None
-    if response.status_code in (401, 403):
+    if response.status_code in (401, 403) and "Authorization" in headers:
         raise AuthError(f"{site}: доступ отклонён, проверьте токен")
     if response.status_code == 429:
         retry = response.headers.get("retry-after", "")

@@ -148,3 +148,10 @@ def test_market_url():
     assert market_url("★ Butterfly Knife | Forest DDPAT (Field-Tested)") == (
         "https://lis-skins.com/market/csgo/"
         "%E2%98%85-butterfly-knife-forest-ddpat-field-tested/")
+
+
+def test_skinport_refusal_does_not_blame_the_token(server):
+    server.reply = Response({}, 403)
+    with pytest.raises(ApiError) as error:
+        Skinport().min_price("K")
+    assert "токен" not in str(error.value)
