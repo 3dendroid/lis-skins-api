@@ -164,10 +164,15 @@ def test_failed_skinport_is_not_asked_again_at_once(server):
     assert skinport.price("K") == 900
 
 
-def test_market_url():
-    assert market_url("★ Butterfly Knife | Forest DDPAT (Field-Tested)") == (
-        "https://lis-skins.com/market/csgo/"
-        "%E2%98%85-butterfly-knife-forest-ddpat-field-tested/")
+@pytest.mark.parametrize("name, page", [
+    ("★ Butterfly Knife | Forest DDPAT (Field-Tested)",
+     "%E2%98%85-butterfly-knife-forest-ddpat-field-tested"),
+    ("StatTrak™ MAC-10 | Light Box (Factory New)", "stattrak-mac-10-light-box-factory-new"),
+    ("M4A4 | 龍王 (Dragon King) (Field-Tested)", "m4a4-dragon-king-field-tested"),
+    ("CS:GO Weapon Case 2", "cs-go-weapon-case-2"),
+    ("Sticker | NBK- | Cologne 2015", "sticker-nbk-cologne-2015")])
+def test_market_url(name, page):
+    assert market_url(name) == f"https://lis-skins.com/market/csgo/{page}/"
 
 
 def test_skinport_refusal_does_not_blame_the_token(server):
