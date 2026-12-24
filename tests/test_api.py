@@ -96,51 +96,56 @@ def test_token_is_checked_on_an_endpoint_that_requires_it(server):
         LisSkins(TOKEN).check_token()
 
 
-def price(name, value):
-    return {"market_hash_name": name, "min_price": value}
+def price(name, value, volume=20, week=None, version=None, quarter=None):
+    """Skinport sales of a skin."""
+    return {"market_hash_name": name, "version": version,
+            "last_7_days": {"median": week, "volume": 1 if week else 0},
+            "last_30_days": {"median": value, "volume": volume},
+            "last_90_days": {"median": quarter or value, "volume": volume}}
 
 
 def test_skinport_uses_lowest_known_version(server):
-    server.reply = Response([price("K", None), price("K", 900), price("K", 700), price("A", None)])
+    server.reply = Response([price("K (FN)", None, version="Ruby"), price("K (FN)", 900, version="Phase 1"),
+                             price("K (FN)", 700, version="Phase 2"), price("A", None)])
     skinport = Skinport()
-    assert skinport.min_price("K") == 700
-    assert skinport.min_price("A") is None
-    assert skinport.min_price("unknown") is None
-    assert skinport.names() == ["A", "K"]
+    assert skinport.price("K (FN)") == 700
+    assert skinport.price("A") is None
+    assert skinport.price("unknown") is None
+    assert skinport.names() == ["A", "K (FN)"]
 
 
 def test_skinport_prices_are_cached_for_thirty_minutes(server):
     now = [1000.0]
     server.reply = Response([price("K", 900)])
     skinport = Skinport(clock=lambda: now[0])
-    skinport.min_price("K")
+    skinport.price("K")
     now[0] += 29 * 60
-    skinport.min_price("K")
+    skinport.price("K")
     assert len(server.calls) == 1
     server.reply = Response([price("K", 800)])
     now[0] += 2 * 60
-    assert skinport.min_price("K") == 800
+    assert skinport.price("K") == 800
 
 
 def test_skinport_keeps_old_prices_when_refresh_fails(server):
     now = [1000.0]
     server.reply = Response([price("K", 900)])
     skinport = Skinport(clock=lambda: now[0])
-    skinport.min_price("K")
+    skinport.price("K")
     now[0] += 31 * 60
     server.reply = Response({}, 500)
-    assert skinport.min_price("K") == 900
+    assert skinport.price("K") == 900
 
 
 def test_skinport_prices_older_than_two_hours_are_not_used(server):
     now = [1000.0]
     server.reply = Response([price("K", 900)])
     skinport = Skinport(clock=lambda: now[0])
-    skinport.min_price("K")
+    skinport.price("K")
     now[0] += 121 * 60
     server.reply = Response({}, 500)
     with pytest.raises(ApiError):
-        skinport.min_price("K")
+        skinport.price("K")
     assert skinport.names() == ["K"]
 
 
@@ -150,11 +155,11 @@ def test_failed_skinport_is_not_asked_again_at_once(server):
     skinport = Skinport(clock=lambda: now[0])
     for _ in range(3):
         with pytest.raises(ApiError):
-            skinport.min_price("K")
+            skinport.price("K")
     assert len(server.calls) == 1
     now[0] += 61
     server.reply = Response([price("K", 900)])
-    assert skinport.min_price("K") == 900
+    assert skinport.price("K") == 900
 
 
 def test_market_url():
@@ -166,7 +171,7 @@ def test_market_url():
 def test_skinport_refusal_does_not_blame_the_token(server):
     server.reply = Response({}, 403)
     with pytest.raises(ApiError) as error:
-        Skinport().min_price("K")
+        Skinport().price("K")
     assert "токен" not in str(error.value)
 
 
@@ -193,3 +198,28 @@ def test_price_list_is_refreshed_every_five_minutes(server):
     server.reply = Response({}, 500)
     with pytest.raises(ApiError):
         prices.quotes()
+
+
+def test_skinport_price_is_what_people_paid(server):
+    server.reply = Response([price("Falling", 50, week=40), price("Rising", 50, week=60),
+                             price("Spike", 50, quarter=30),
+                             price("Rare", 50, volume=9), price("Unsold", None, volume=0)])
+    skinport = Skinport()
+    assert [skinport.price(n) for n in ("Falling", "Rising", "Spike", "Rare", "Unsold")] == [
+        40, 50, 30, None, None]
+    assert server.calls[0][0] == "https://api.skinport.com/v1/sales/history"
+
+
+def test_doppler_phases_have_their_own_prices(server):
+    server.reply = Response([price("K | Doppler (Factory New)", 4000, version="Ruby"),
+                             price("K | Doppler (Factory New)", 900, version="Phase 1")])
+    skinport = Skinport()
+    assert skinport.price("K | Doppler Ruby (Factory New)") == 4000
+    assert skinport.price("K | Doppler (Factory New)") == 900
+    assert skinport.names() == ["K | Doppler (Factory New)"]
+
+
+def test_rare_pattern_does_not_price_the_ordinary_skin(server):
+    server.reply = Response([price("Five | Case Hardened (Well-Worn)", 8, volume=3),
+                             price("Five | Case Hardened (Well-Worn)", 26, version="Blue Gem")])
+    assert Skinport().price("Five | Case Hardened (Well-Worn)") is None

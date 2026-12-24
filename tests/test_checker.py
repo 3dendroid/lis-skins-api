@@ -32,7 +32,7 @@ class FakeSkinport:
     def __init__(self, prices=None, error=None):
         self.prices, self.error = prices or {}, error
 
-    def min_price(self, name):
+    def price(self, name):
         if self.error:
             raise self.error
         return self.prices.get(name)

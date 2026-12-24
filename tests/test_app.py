@@ -133,3 +133,16 @@ def test_every_check_records_prices_of_all_skins_but_not_stickers(services):
 def test_check_works_without_the_price_list(services):
     services._prices = FakePrices(ApiError("x"))
     assert services.check().results == []
+
+
+def test_deals_skip_stickers_and_need_skinport(services):
+    services._prices = FakePrices({NAME: Quote(20, 3), "Sticker | X": Quote(1, 1)})
+    services._skinport.price = lambda name: 25
+    assert [d.name for d in services.deals()] == [NAME]
+    assert services.sold_price(NAME) == 25
+
+    def broken(name):
+        raise ApiError("Skinport: нет связи")
+    services._skinport.price = broken
+    with pytest.raises(ApiError):
+        services.deals()

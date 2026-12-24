@@ -12,7 +12,8 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from skin_watcher.api import ApiError, LisSkins, PriceList, Skinport
 from skin_watcher.checker import Checker, CheckResult
-from skin_watcher.models import Offer, Quote, Sale
+from skin_watcher.models import Deal, Offer, Quote, Sale
+from skin_watcher.scoring import find_deals
 from skin_watcher.steam import Steam
 from skin_watcher.storage import Store
 from skin_watcher.ui import MainWindow, apply_theme, format_discount, open_listing
@@ -72,12 +73,21 @@ class Services:
 
     def _record_market(self) -> None:
         try:
-            quotes = self._prices.quotes()
+            quotes = self._skin_quotes()
         except ApiError:
             return  # only the chart loses a point, and the next check tries again
-        skins = {name: quote.price for name, quote in quotes.items()
-                 if name.startswith("★") or name.endswith(WEARS)}
-        self._store.record_market(date.today(), skins)
+        self._store.record_market(date.today(), {n: q.price for n, q in quotes.items()})
+
+    def _skin_quotes(self) -> dict[str, Quote]:
+        """Weapons, knives and gloves, without stickers and cases."""
+        return {name: quote for name, quote in self._prices.quotes().items()
+                if name.startswith("★") or name.endswith(WEARS)}
+
+    def deals(self) -> list[Deal]:
+        return find_deals(self._skin_quotes(), self._skinport.price)
+
+    def sold_price(self, name: str) -> float | None:
+        return self._skinport.price(name)
 
     def steam_sales(self, name: str) -> list[Sale]:
         return self._steam.sales(name)

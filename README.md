@@ -26,10 +26,10 @@ Watches the skins you choose and notifies you when a listing is cheaper than the
 
 Closing the window leaves the app in the tray; quit from the tray menu.
 
-- **Market price:** the lowest of the Skinport minimum, the usual LIS-SKINS price and recent Steam sales. With a float limit, only LIS-SKINS listings within that limit are compared.
+- **Market price:** the lowest of recent Skinport sales, the usual LIS-SKINS price and recent Steam sales. With a float limit, only LIS-SKINS listings within that limit are compared.
 - **Price chart:** Steam sales and the lowest LIS-SKINS price of each day the app was running. LIS-SKINS does not publish past prices, so the app records those of all skins itself (last 180 days, about 60 MB; watched skins are kept longer). Switch between 3 months, half a year and all time; periods over a year are drawn by week. Steam prices are read from its market pages, not an official API, so they may stop working when Steam changes them. Other currencies are converted to dollars at today's rate from [ExchangeRate-API](https://www.exchangerate-api.com).
 - **"предварительно":** fewer than 7 days of price history so far. History grows only while the app runs.
-- **Doppler:** phases are not told apart, so their discounts can be misleading.
+- **"Находки":** every weapon, knife and glove within your budget whose cheapest LIS-SKINS listing is at least 5% below recent Skinport sales. Skins with fewer than 10 sales a month are skipped.
 - **Your data:** `.env` next to the app holds your token in plain text. Do not share the folder.
 
 Run from source with Python 3.12: `pip install -r requirements.txt`, then `python -m skin_watcher`. Tests: `pip install -r requirements-dev.txt`, then `pytest`.

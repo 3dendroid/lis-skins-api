@@ -10,11 +10,12 @@ from .models import Listing, Quote
 
 LIS_SKINS = "https://api.lis-skins.com/v1"
 PRICE_LIST = "https://lis-skins.com/market_export_json/csgo.json"
-SKINPORT = "https://api.skinport.com/v1/items"
+SKINPORT = "https://api.skinport.com/v1/sales/history"
 TIMEOUT = 15
 CACHE_SECONDS = 30 * 60
 LIST_CACHE_SECONDS = 5 * 60
 RETRY_SECONDS = 60
+MIN_SOLD = 10  # sales in a month
 MAX_AGE_SECONDS = 2 * 60 * 60
 
 
@@ -105,24 +106,25 @@ class PriceList:
 
 
 class Skinport:
-    """Lowest prices of all skins, downloaded at once and cached."""
+    """What people paid for every skin lately, downloaded at once and cached."""
 
     def __init__(self, clock=time.monotonic):
         self._clock = clock
         self._prices: dict[str, float | None] = {}
+        self._phases: set[str] = set()
         self._loaded_at = 0.0
         self._next_load: float | None = None
         self._error: ApiError | None = None
         self._lock = threading.Lock()
 
-    def min_price(self, name: str) -> float | None:
+    def price(self, name: str) -> float | None:
         prices = self._load()
         if self._error and self._clock() - self._loaded_at > MAX_AGE_SECONDS:
             raise ApiError(str(self._error))
         return prices.get(name)
 
     def names(self) -> list[str]:
-        return sorted(self._load())
+        return sorted(self._load().keys() - self._phases)
 
     def _load(self) -> dict[str, float | None]:
         with self._lock:
@@ -143,15 +145,32 @@ class Skinport:
         body = _get("Skinport", SKINPORT, headers={"Accept-Encoding": "br"},
                     params={"app_id": 730, "currency": "USD"})
         prices: dict[str, float | None] = {}
+        phases = set()
+        cheapest: dict[str, float | None] = {}  # phase, for names sold only by phase
         try:
             for item in body:
-                name, price = item["market_hash_name"], item["min_price"]
-                known = prices.get(name)
-                if known is None or (price is not None and price < known):
+                name, price = item["market_hash_name"], _usual_price(item)
+                if item["version"]:  # LIS-SKINS writes it as "Doppler Ruby (Factory New)"
+                    phase = name.replace(" (", f" {item['version']} (")
+                    prices[phase] = price
+                    phases.add(phase)
+                    known = cheapest.get(name)
+                    if known is None or (price is not None and price < known):
+                        cheapest[name] = price
+                else:
                     prices[name] = price
         except (KeyError, TypeError):
             raise ApiError("Skinport: непонятный ответ") from None
-        return prices
+        self._phases = phases
+        return cheapest | prices
+
+
+def _usual_price(item: dict) -> float | None:
+    """Lowest of the week, month and quarter medians, so that a short rise does not count."""
+    if item["last_30_days"]["volume"] < MIN_SOLD:
+        return None
+    medians = [item[f"last_{days}_days"]["median"] for days in (7, 30, 90)]
+    return min((p for p in medians if p is not None), default=None)
 
 
 def market_url(name: str) -> str:

@@ -28,6 +28,15 @@ class Quote:
 
 
 @dataclass(frozen=True)
+class Deal:
+    """A skin that is now cheaper on LIS-SKINS than people usually pay for it."""
+    name: str
+    price: float
+    market: float
+    discount: float
+
+
+@dataclass(frozen=True)
 class Sale:
     """Steam sales of one day."""
     day: date

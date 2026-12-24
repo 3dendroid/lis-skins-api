@@ -3,7 +3,7 @@
 from datetime import date, timedelta
 from statistics import median
 
-from .models import Listing, Offer, Reference, Sale, Watch
+from .models import Deal, Listing, Offer, Quote, Reference, Sale, Watch
 from .weighted import weighted_median
 
 MIN_HISTORY_DAYS = 7
@@ -11,6 +11,7 @@ SAMPLE_SIZE = 10
 MIN_SAMPLE = 5
 MIN_SALES = 5
 CLOSE_DISCOUNT = 0.02
+MIN_DEAL = 0.05
 EPS = 1e-9
 
 
@@ -29,7 +30,7 @@ def steam_price(sales: list[Sale], today: date) -> float | None:
     return None
 
 
-def reference_price(watch: Watch, skinport_min: float | None, history: list[float],
+def reference_price(watch: Watch, skinport: float | None, history: list[float],
                     listings: list[Listing], steam: float | None = None) -> Reference | None:
     """`history` holds daily minimum prices, today excluded."""
     usual = median(history) if len(history) >= MIN_HISTORY_DAYS else None
@@ -43,7 +44,7 @@ def reference_price(watch: Watch, skinport_min: float | None, history: list[floa
             return None
         return Reference(median(prices[:SAMPLE_SIZE]), True)
 
-    known = [p for p in (skinport_min, usual, steam) if p is not None]
+    known = [p for p in (skinport, usual, steam) if p is not None]
     return Reference(min(known), usual is None) if known else None
 
 
@@ -56,6 +57,16 @@ def find_offers(watch: Watch, listings: list[Listing],
     offers = [Offer(watch, x, reference, 1 - x.price / reference.price) for x in suitable]
     offers = [o for o in offers if o.discount >= watch.min_discount - EPS]
     return _ordered(offers)
+
+
+def find_deals(quotes: dict[str, Quote], market_price) -> list[Deal]:
+    """Skins cheaper than `market_price(name)`, the biggest discount first."""
+    deals = []
+    for name, quote in quotes.items():
+        market = market_price(name)
+        if market and 1 - quote.price / market >= MIN_DEAL - EPS:
+            deals.append(Deal(name, quote.price, market, 1 - quote.price / market))
+    return sorted(deals, key=lambda d: -d.discount)
 
 
 def _ordered(offers: list[Offer]) -> list[Offer]:

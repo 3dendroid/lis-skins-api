@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 from skin_watcher import images, ui
 from skin_watcher.api import ApiError, AuthError
 from skin_watcher.checker import CheckResult, WatchResult
-from skin_watcher.models import Listing, Offer, Quote, Reference, Sale, Watch
+from skin_watcher.models import Deal, Listing, Offer, Quote, Reference, Sale, Watch
 from skin_watcher.price_chart import PriceChart
 from skin_watcher.storage import Store
 from skin_watcher.ui import MainWindow, WatchDialog, run_in_background
@@ -29,6 +29,15 @@ class FakeServices:
         self.token, self.result, self.token_error = "t", CheckResult(), None
         self.steam_error = self.quote_error = None
         self.quotes = {OTHER: Quote(980.2, 130)}
+        self.sold, self.found = {}, []
+
+    def sold_price(self, name):
+        return self.sold.get(name)
+
+    def deals(self):
+        if isinstance(self.found, Exception):
+            raise self.found
+        return self.found
 
     def quote(self, name):
         if self.quote_error:
@@ -100,7 +109,9 @@ def offer(watch, price=24.10, market=29.50, preliminary=False, unlock=None, id=1
 
 
 def text(window):
-    return "\n".join(x.text() for x in window.findChildren(QLabel) if x.isVisibleTo(window))
+    labels = [x.text() for x in window.findChildren(QLabel) if x.isVisibleTo(window)]
+    tabs = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+    return "\n".join(labels + tabs)
 
 
 def check(window, services, runner, result):
@@ -468,7 +479,7 @@ def test_following_a_found_skin_adds_it_to_the_list(setup, monkeypatch):
 
 
 def test_dialog_warns_about_a_price_far_below_the_market(app):
-    dialog = WatchDialog(Watch(None, NAME, 980.2), Quote(980.2, 130))
+    dialog = WatchDialog(Watch(None, NAME, 980.2), Quote(980.2, 130), None)
     assert not dialog.warning.isVisibleTo(dialog)
     assert dialog.discount.value() == 10
     dialog.max_price.setValue(10)
@@ -481,7 +492,7 @@ def test_dialog_warns_about_a_price_far_below_the_market(app):
 
 def test_dialog_keeps_values_of_an_edited_watch(app):
     watch = Watch(5, NAME, 26, 0.2, 0.15)
-    assert WatchDialog(watch, None).watch() == watch
+    assert WatchDialog(watch, None, None).watch() == watch
 
 
 def test_image_url():
@@ -548,3 +559,63 @@ def test_old_last_sale_is_shown_with_its_date(setup):
     window.show_skin(OTHER)
     runner.finish()
     assert "Steam, последняя продажа 06.01.2020 за $9.00" in text(window)
+
+
+def deal_names(window):
+    return [window.deals.item(i).text().split("\n")[0] for i in range(window.deals.count())]
+
+
+def test_deals_within_the_budget(setup):
+    window, store, services, runner, _ = setup
+    services.found = [Deal("Cheap", 5, 10, 0.5), Deal(OTHER, 34.25, 42.48, 0.19),
+                      Deal("Dear", 500, 550, 0.09)]
+    check(window, services, runner, CheckResult())
+    runner.finish()  # deals are loaded after the check
+    assert "Находки (1)" in text(window)
+    assert deal_names(window) == [OTHER]
+    assert "$34.25, на 19% дешевле обычных продаж ($42.48)" in window.deals.item(0).text()
+    window.price_from.setValue(1)
+    window.price_to.setValue(1000)
+    assert deal_names(window) == ["Cheap", OTHER, "Dear"]
+    assert (store.get("deals_from", ""), store.get("deals_to", "")) == ("1", "1000")
+
+
+def test_click_on_a_deal_shows_the_skin(setup):
+    window, _, services, runner, _ = setup
+    services.found = [Deal(OTHER, 34.25, 42.48, 0.19)]
+    check(window, services, runner, CheckResult())
+    runner.finish()  # deals are loaded after the check
+    window.deals.itemClicked.emit(window.deals.item(0))
+    runner.finish()
+    assert "LIS-SKINS от $980.20" in text(window)
+    assert window.follow.isVisibleTo(window)
+
+
+def test_no_deals_and_failed_deals_are_explained(setup):
+    window, _, services, runner, _ = setup
+    window.tabs.setCurrentIndex(1)
+    runner.finish()
+    assert "ничего выгодного" in text(window)
+    services.found = ApiError("Skinport: нет связи")
+    check(window, services, runner, CheckResult())
+    runner.finish()  # deals are loaded after the check
+    assert "Skinport: нет связи" in text(window)
+
+
+def test_card_compares_the_price_with_the_market(setup):
+    window, _, services, runner, _ = setup
+    services.sold = {OTHER: 30}
+    services.quotes = {OTHER: Quote(36, 2)}
+    window.show_skin(OTHER)
+    runner.finish()
+    assert "на 20% дороже рынка ($30.00)" in text(window)
+
+
+def test_dialog_tells_the_price_that_triggers_a_notification(app):
+    dialog = WatchDialog(Watch(None, NAME, 24.42), Quote(24.42, 5), 22.60)
+    assert "на 8% дороже рынка ($22.60)" in dialog.now.text()
+    assert "до $20.34" in dialog.trigger.text()
+    dialog.max_price.setValue(15)
+    assert "до $15.00" in dialog.trigger.text()
+    dialog.use_float.setChecked(True)
+    assert not dialog.trigger.isVisibleTo(dialog)
