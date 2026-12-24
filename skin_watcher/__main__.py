@@ -10,12 +10,15 @@ from PySide6.QtCore import QLockFile, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
+from skin_watcher import autostart
 from skin_watcher.api import ApiError, LisSkins, PriceList, Skinport
 from skin_watcher.checker import Checker, CheckResult
-from skin_watcher.models import Offer, Quote, Sale
+from skin_watcher.inventory import Inventory
+from skin_watcher.models import Deal, Drop, Offer, Owned, Quote, Sale
+from skin_watcher.scoring import find_deals
 from skin_watcher.steam import Steam
 from skin_watcher.storage import Store
-from skin_watcher.ui import MainWindow, apply_theme, format_discount, open_listing
+from skin_watcher.ui import MainWindow, apply_theme, format_discount, open_skin
 
 TOKEN_KEY = "LIS_SKINS_API_TOKEN"
 WEARS = ("(Factory New)", "(Minimal Wear)", "(Field-Tested)", "(Well-Worn)", "(Battle-Scarred)")
@@ -44,6 +47,7 @@ class Services:
         self._skinport = Skinport()
         self._prices = PriceList()
         self._steam = Steam(store)
+        self._inventory = Inventory()
         values = dotenv_values(self._env) if self._env.exists() else {}
         self.token = values.get(TOKEN_KEY) or ""
 
@@ -72,12 +76,27 @@ class Services:
 
     def _record_market(self) -> None:
         try:
-            quotes = self._prices.quotes()
+            quotes = self._skin_quotes()
         except ApiError:
             return  # only the chart loses a point, and the next check tries again
-        skins = {name: quote.price for name, quote in quotes.items()
-                 if name.startswith("★") or name.endswith(WEARS)}
-        self._store.record_market(date.today(), skins)
+        self._store.record_market(date.today(), {n: q.price for n, q in quotes.items()})
+
+    def _skin_quotes(self) -> dict[str, Quote]:
+        """Weapons, knives and gloves, without stickers and cases."""
+        return {name: quote for name, quote in self._prices.quotes().items()
+                if name.startswith("★") or name.endswith(WEARS)}
+
+    def deals(self) -> list[Deal]:
+        return find_deals(self._skin_quotes(), self._skinport.low_price)
+
+    def sold_price(self, name: str) -> float | None:
+        return self._skinport.price(name)
+
+    def inventory(self, link: str) -> list[Owned]:
+        items = self._inventory.items(link)
+        quotes = self._prices.quotes()
+        return [Owned(item, quotes[item.name].price if item.name in quotes else None,
+                      self._skinport.price(item.name)) for item in items]
 
     def steam_sales(self, name: str) -> list[Sale]:
         return self._steam.sales(name)
@@ -104,6 +123,22 @@ def message(offers: list[Offer]) -> tuple[str, str]:
     return top.listing.name, body
 
 
+def deals_message(deals: list[Deal]) -> tuple[str, str]:
+    top = deals[0]
+    body = f"${top.price:.2f}, на {top.discount * 100:.0f}% дешевле обычных продаж"
+    if len(deals) > 1:
+        body += f"\nВсего новых находок: {len(deals)}"
+    return top.name, body
+
+
+def drops_message(drops: list[Drop]) -> tuple[str, str]:
+    top = drops[0]
+    body = f"${top.price:.2f}, за неделю подешевел на {top.share * 100:.0f}%"
+    if len(drops) > 1:
+        body += f"\nВсего подешевело скинов: {len(drops)}"
+    return top.name, body
+
+
 def icon() -> QIcon:
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -126,7 +161,7 @@ class Tray(QSystemTrayIcon):
     def __init__(self, window, on_quit):
         super().__init__(icon(), window)
         self._window = window
-        self._last: Offer | None = None
+        self._last: str | None = None  # skin of the last message
         self._menu = QMenu()
         self._menu.addAction("Открыть", self.show_window)
         self._menu.addAction("Выход", on_quit)
@@ -136,8 +171,17 @@ class Tray(QSystemTrayIcon):
         self.messageClicked.connect(self._open_last)
 
     def announce(self, offers: list[Offer]) -> None:
-        self._last = best(offers)
-        self.showMessage(*message(offers), icon(), 10_000)
+        self._announce(*message(offers))
+
+    def announce_deals(self, deals: list[Deal]) -> None:
+        self._announce(*deals_message(deals))
+
+    def announce_drops(self, drops: list[Drop]) -> None:
+        self._announce(*drops_message(drops))
+
+    def _announce(self, name: str, body: str) -> None:
+        self._last = name
+        self.showMessage(name, body, icon(), 10_000)
 
     def announce_stop(self, reason: str) -> None:
         self._last = None
@@ -154,7 +198,7 @@ class Tray(QSystemTrayIcon):
 
     def _open_last(self) -> None:
         if self._last:
-            open_listing(self._last)
+            open_skin(self._last)
         else:
             self.show_window()
 
@@ -181,9 +225,14 @@ def main() -> int:
     window = MainWindow(store, Services(folder, store))
     tray = Tray(window, app.quit)
     window.notify.connect(tray.announce)
+    window.deals_found.connect(tray.announce_deals)
+    window.dropped.connect(tray.announce_drops)
     window.stopped.connect(tray.announce_stop)
     tray.show()
-    window.show()
+    if autostart.available() and autostart.is_on():
+        autostart.turn(True)  # the file may have been moved
+    if autostart.HIDDEN not in sys.argv:
+        window.show()
     return app.exec()
 
 

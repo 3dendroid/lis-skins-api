@@ -2,6 +2,7 @@
 
 import math
 from datetime import date, timedelta
+from statistics import median
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen, QPolygonF
@@ -13,6 +14,7 @@ from .weighted import weighted_median
 PERIODS = {"3 месяца": 90, "Полгода": 180, "Всё время": None}
 MAX_DAILY = 365  # longer periods are drawn by week, years of days merge into a solid band
 MAX_DOTS = 31
+ODD = 1.5  # times away from the neighbours
 STEAM, LIS = QColor("#3987e5"), QColor("#d95926")
 SURFACE, GRID = QColor("#20232a"), QColor("#343945")
 TEXT, MUTED = QColor("#e6e8ec"), QColor("#9aa1ad")
@@ -22,6 +24,17 @@ def nice_step(span: float, lines: int = 4) -> float:
     raw = span / lines
     size = 10 ** math.floor(math.log10(raw))
     return next(size * k for k in (1, 2, 2.5, 5, 10) if size * k >= raw)
+
+
+def without_odd_sales(sales: list[Sale]) -> list[Sale]:
+    """Drops one or two sales a day at a price far from the days around, like $0.03 for a knife."""
+    def odd(i: int) -> bool:
+        if sales[i].count > 2 or not 3 <= i < len(sales) - 3:
+            return False
+        usual = median(s.price for s in sales[max(0, i - 7):i + 8])
+        return not usual / ODD <= sales[i].price <= usual * ODD
+
+    return [s for i, s in enumerate(sales) if not odd(i)]
 
 
 def by_week(sales: list[Sale], lows: list[tuple[date, float]]
@@ -53,7 +66,8 @@ class PriceChart(QWidget):
 
     def show_prices(self, sales: list[Sale], lows: list[tuple[date, float]],
                     max_price: float | None, today: date) -> None:
-        self._all, self.max_price, self._today = (sales, lows), max_price, today
+        self._all = without_odd_sales(sales), lows
+        self.max_price, self._today = max_price, today
         self._select_period()
 
     def set_period(self, days: int | None) -> None:

@@ -4,7 +4,7 @@ import pytest
 
 from skin_watcher.api import ApiError, AuthError, RateLimited
 from skin_watcher.checker import Checker, CheckResult, next_interval
-from skin_watcher.models import Listing, Sale, Watch
+from skin_watcher.models import Drop, Listing, Sale, Watch
 from skin_watcher.storage import Store
 
 TODAY = date(2026, 12, 23)
@@ -32,7 +32,7 @@ class FakeSkinport:
     def __init__(self, prices=None, error=None):
         self.prices, self.error = prices or {}, error
 
-    def min_price(self, name):
+    def price(self, name):
         if self.error:
             raise self.error
         return self.prices.get(name)
@@ -157,3 +157,10 @@ def test_interval_doubles_while_limited():
     assert next_interval(300, 1200, ok) == 300
     assert next_interval(300, 2400, limited) == 3600
     assert next_interval(7200, 7200, limited) == 7200
+
+
+def test_change_since_last_week(store):
+    watch = store.save_watch(Watch(None, "A", 5))
+    store.record_min(watch, TODAY - timedelta(days=7), 100)
+    result = Checker(store, FakeLis({"A": [lot(90)]}), FakeSkinport(), FakeSteam()).run(TODAY)
+    assert result.results[0].drop == Drop("A", 90, 100)

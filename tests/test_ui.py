@@ -10,10 +10,10 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 from skin_watcher import images, ui
 from skin_watcher.api import ApiError, AuthError
 from skin_watcher.checker import CheckResult, WatchResult
-from skin_watcher.models import Listing, Offer, Quote, Reference, Sale, Watch
+from skin_watcher.models import Deal, Drop, Item, Listing, Offer, Owned, Quote, Reference, Sale, Watch
 from skin_watcher.price_chart import PriceChart
 from skin_watcher.storage import Store
-from skin_watcher.ui import MainWindow, WatchDialog, run_in_background
+from skin_watcher.ui import MainWindow, SettingsDialog, WatchDialog, run_in_background
 
 NAME = "AK-47 | Redline (Field-Tested)"
 OTHER = "AK-47 | Fire Serpent (Minimal Wear)"
@@ -29,6 +29,20 @@ class FakeServices:
         self.token, self.result, self.token_error = "t", CheckResult(), None
         self.steam_error = self.quote_error = None
         self.quotes = {OTHER: Quote(980.2, 130)}
+        self.sold, self.found, self.owned = {}, [], []
+
+    def inventory(self, link):
+        if isinstance(self.owned, Exception):
+            raise self.owned
+        return self.owned
+
+    def sold_price(self, name):
+        return self.sold.get(name)
+
+    def deals(self):
+        if isinstance(self.found, Exception):
+            raise self.found
+        return self.found
 
     def quote(self, name):
         if self.quote_error:
@@ -100,7 +114,9 @@ def offer(watch, price=24.10, market=29.50, preliminary=False, unlock=None, id=1
 
 
 def text(window):
-    return "\n".join(x.text() for x in window.findChildren(QLabel) if x.isVisibleTo(window))
+    labels = [x.text() for x in window.findChildren(QLabel) if x.isVisibleTo(window)]
+    tabs = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+    return "\n".join(labels + tabs)
 
 
 def check(window, services, runner, result):
@@ -468,7 +484,7 @@ def test_following_a_found_skin_adds_it_to_the_list(setup, monkeypatch):
 
 
 def test_dialog_warns_about_a_price_far_below_the_market(app):
-    dialog = WatchDialog(Watch(None, NAME, 980.2), Quote(980.2, 130))
+    dialog = WatchDialog(Watch(None, NAME, 980.2), Quote(980.2, 130), None)
     assert not dialog.warning.isVisibleTo(dialog)
     assert dialog.discount.value() == 10
     dialog.max_price.setValue(10)
@@ -481,7 +497,7 @@ def test_dialog_warns_about_a_price_far_below_the_market(app):
 
 def test_dialog_keeps_values_of_an_edited_watch(app):
     watch = Watch(5, NAME, 26, 0.2, 0.15)
-    assert WatchDialog(watch, None).watch() == watch
+    assert WatchDialog(watch, None, None).watch() == watch
 
 
 def test_image_url():
@@ -548,3 +564,172 @@ def test_old_last_sale_is_shown_with_its_date(setup):
     window.show_skin(OTHER)
     runner.finish()
     assert "Steam, последняя продажа 06.01.2020 за $9.00" in text(window)
+
+
+def deal_names(window):
+    return [window.deals.item(i).text().split("\n")[0] for i in range(window.deals.count())]
+
+
+def test_deals_within_the_budget(setup):
+    window, store, services, runner, _ = setup
+    services.found = [Deal("Cheap", 5, 10, 0.5), Deal(OTHER, 34.25, 42.48, 0.19),
+                      Deal("Dear", 500, 550, 0.09)]
+    check(window, services, runner, CheckResult())
+    runner.finish()  # deals are loaded after the check
+    assert "Находки (1)" in text(window)
+    assert deal_names(window) == [OTHER]
+    assert "$34.25 вместо обычных $42.48: дешевле на $8.23 (19%)" in window.deals.item(0).text()
+    window.price_from.setValue(1)
+    window.price_to.setValue(1000)
+    assert deal_names(window) == ["Dear", OTHER, "Cheap"]
+    window.deals_order.setCurrentIndex(1)
+    assert deal_names(window) == ["Cheap", OTHER, "Dear"]
+    assert (store.get("deals_from", ""), store.get("deals_to", "")) == ("1", "1000")
+
+
+def test_click_on_a_deal_shows_the_skin(setup):
+    window, _, services, runner, _ = setup
+    services.found = [Deal(OTHER, 34.25, 42.48, 0.19)]
+    check(window, services, runner, CheckResult())
+    runner.finish()  # deals are loaded after the check
+    window.deals.itemClicked.emit(window.deals.item(0))
+    runner.finish()
+    assert "LIS-SKINS от $980.20" in text(window)
+    assert window.follow.isVisibleTo(window)
+
+
+def test_no_deals_and_failed_deals_are_explained(setup):
+    window, _, services, runner, _ = setup
+    window.tabs.setCurrentIndex(1)
+    runner.finish()
+    assert "ничего выгодного" in text(window)
+    services.found = ApiError("Skinport: нет связи")
+    check(window, services, runner, CheckResult())
+    runner.finish()  # deals are loaded after the check
+    assert "Skinport: нет связи" in text(window)
+
+
+def test_card_compares_the_price_with_the_market(setup):
+    window, _, services, runner, _ = setup
+    services.sold = {OTHER: 30}
+    services.quotes = {OTHER: Quote(36, 2)}
+    window.show_skin(OTHER)
+    runner.finish()
+    assert "на 20% дороже рынка ($30.00)" in text(window)
+
+
+def test_dialog_tells_the_price_that_triggers_a_notification(app):
+    dialog = WatchDialog(Watch(None, NAME, 24.42), Quote(24.42, 5), 22.60)
+    assert "на 8% дороже рынка ($22.60)" in dialog.now.text()
+    assert "до $20.34" in dialog.trigger.text()
+    dialog.max_price.setValue(15)
+    assert "до $15.00" in dialog.trigger.text()
+    dialog.use_float.setChecked(True)
+    assert not dialog.trigger.isVisibleTo(dialog)
+
+
+def refresh_deals(window, runner, services, *deals):
+    services.found = list(deals)
+    window.tabs.setCurrentIndex(1 - window.tabs.currentIndex())
+    runner.finish()
+
+
+def test_only_new_affordable_deals_are_announced(setup):
+    window, store, services, runner, _ = setup
+    store.set("deals_known", "")
+    told = []
+    window.deals_found.connect(told.append)
+    known, new = Deal("Known", 50, 100, 0.5), Deal("New", 50, 100, 0.5)
+    refresh_deals(window, runner, services, known)
+    assert told == []  # the first list is not news
+    refresh_deals(window, runner, services, known, new, Deal("Dear", 500, 900, 0.4),
+                  Deal("Small", 50, 54, 0.07))
+    assert told == [[new]]
+    window.price_to.setValue(1000)
+    refresh_deals(window, runner, services, known, new, Deal("Dear", 500, 900, 0.4))
+    assert len(told) == 1
+    store.set("deal_alerts", "0")
+    refresh_deals(window, runner, services, Deal("Newer", 50, 100, 0.5))
+    assert len(told) == 1
+
+
+def test_price_drop_is_announced_once(setup):
+    window, store, services, runner, watch = setup
+    told = []
+    window.dropped.connect(told.append)
+    lowest = Listing(1, NAME, 94, 0.1, None)
+
+    def result(price):
+        return CheckResult([WatchResult(watch, lowest=lowest, drop=Drop(NAME, price, 100))])
+    check(window, services, runner, result(96))
+    assert told == []
+    assert "за неделю −4%" in text(window)
+    check(window, services, runner, result(94))
+    check(window, services, runner, result(94))
+    assert told == [[Drop(NAME, 94, 100)]]
+    store.set("drop_percent", "0")
+    check(window, services, runner, result(50))
+    assert len(told) == 1
+
+
+def test_lonely_odd_sales_are_left_out_of_the_chart(app):
+    today = date.today()
+    sales = [Sale(today - timedelta(days=i), 1200, 5) for i in range(20, -1, -1)]
+    sales[10] = replace(sales[10], price=0.03, count=1)
+    sales[12] = replace(sales[12], price=600, count=30)
+    chart = PriceChart()
+    chart.show_prices(sales, [], None, today)
+    assert chart.sales == sales[:10] + sales[11:]
+
+
+def test_settings_dialog(app):
+    dialog = SettingsDialog(5, True, False, 0)
+    assert dialog.drop.text() == "не сообщать"
+    assert not dialog.deals.isChecked()
+
+
+def test_inventory_shows_items_and_their_value(setup):
+    window, store, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    services.owned = [Owned(Item("Case", 3, ""), 1.2, 1), Owned(Item(OTHER, 1, ""), 980, None),
+                      Owned(Item("Pin", 1, ""), None, None)]
+    window.profile.setText(" gabe ")
+    window.profile.returnPressed.emit()
+    store.record_worth(date.today() - timedelta(days=7), 1000)
+    runner.finish()
+    rows = [window.owned.item(i).text() for i in range(window.owned.count())]
+    assert rows == [f"{OTHER}\n$980.00: LIS-SKINS от $980.00",
+                    "Case ×3\n$3.00: Skinport $1.00, LIS-SKINS от $1.20", "Pin\nцена неизвестна"]
+    assert "≈ $983.00" in text(window)
+    assert "Предметов: 5, без цены: 1, за неделю −$17.00" in text(window)
+    assert store.get("steam_profile", "") == "gabe"
+    assert store.worth()[-1] == (date.today(), 983)
+    window.owned.itemClicked.emit(window.owned.item(0))
+    runner.finish()
+    assert "LIS-SKINS от $980.20" in text(window)
+
+
+def test_another_profile_starts_a_new_history(setup):
+    window, store, services, runner, _ = setup
+    store.set("steam_profile", "old")
+    store.record_worth(date.today() - timedelta(days=1), 500)
+    window._load_inventory()
+    late, runner.jobs = runner.jobs, []
+    window.profile.setText("new")
+    window.profile.returnPressed.emit()
+    services.owned = [Owned(Item("Case", 1, ""), 1, 1)]
+    runner.finish()
+    services.owned = [Owned(Item("Case", 9, ""), 1, 1)]
+    runner.jobs = late
+    runner.finish()
+    assert store.worth() == [(date.today(), 1)]
+
+
+def test_closed_inventory_is_explained(setup):
+    window, _, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    services.owned = ApiError("Инвентарь закрыт")
+    window.profile.setText("gabe")
+    window.profile.returnPressed.emit()
+    runner.finish()
+    assert "Инвентарь закрыт" in text(window)

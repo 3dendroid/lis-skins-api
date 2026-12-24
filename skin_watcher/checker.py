@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from .api import ApiError, AuthError, RateLimited
-from .models import Listing, Offer, Reference, Watch
+from .models import Drop, Listing, Offer, Reference, Watch
 from .scoring import find_offers, float_matches, reference_price, steam_price
 
 MAX_INTERVAL = 60 * 60
@@ -17,6 +17,7 @@ class WatchResult:
     lowest: Listing | None = None
     error: str | None = None
     reference: Reference | None = None
+    drop: Drop | None = None  # against last week; the price may also have risen
 
 
 @dataclass
@@ -67,10 +68,10 @@ class Checker:
         if lowest:
             self._store.record_min(watch, today, lowest.price)
 
-        skinport_min = steam = None
+        skinport = steam = None
         if watch.max_float is None:
             try:
-                skinport_min = self._skinport.min_price(watch.name)
+                skinport = self._skinport.price(watch.name)
             except ApiError as error:
                 check.warning = str(error)
             try:
@@ -79,9 +80,11 @@ class Checker:
                 check.warning = check.warning or str(error)
 
         history = self._store.daily_minima(watch, today)
-        reference = reference_price(watch, skinport_min, history, listings, steam)
+        reference = reference_price(watch, skinport, history, listings, steam)
         offers = find_offers(watch, listings, reference)
-        return WatchResult(watch, offers, lowest, reference=reference)
+        before = self._store.week_ago(watch, today)
+        drop = Drop(watch.name, lowest.price, before) if lowest and before else None
+        return WatchResult(watch, offers, lowest, reference=reference, drop=drop)
 
 
 def next_interval(base: int, current: int, result: CheckResult) -> int:

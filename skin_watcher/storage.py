@@ -10,6 +10,8 @@ from .models import Sale, Watch
 
 HISTORY_DAYS = 14
 MARKET_DAYS = 180
+ALERT_DAYS = 7
+ALERT_AGAIN = 0.95
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS watches (
@@ -19,6 +21,8 @@ CREATE TABLE IF NOT EXISTS history (
     watch_id INTEGER NOT NULL, day TEXT NOT NULL, price REAL NOT NULL,
     PRIMARY KEY (watch_id, day));
 CREATE TABLE IF NOT EXISTS notified (listing_id INTEGER PRIMARY KEY, price REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, price REAL NOT NULL, day INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS worth (day INTEGER PRIMARY KEY, total REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS skins (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS market (
     skin_id INTEGER NOT NULL, day INTEGER NOT NULL, price REAL NOT NULL,
@@ -117,6 +121,11 @@ class Store:
         first = today - timedelta(days=HISTORY_DAYS)
         return [price for day, price in self.lows(watch, first) if day < today]
 
+    def week_ago(self, watch: Watch, today: date) -> float | None:
+        """Lowest price about a week ago."""
+        lows = self.lows(watch, today - timedelta(days=7))
+        return lows[0][1] if lows and lows[0][0] <= today - timedelta(days=5) else None
+
     def steam_sales(self, name: str) -> tuple[float, list[Sale]] | None:
         rows = self._read("SELECT loaded_at, sales FROM steam_history WHERE name = ?", (name,))
         if not rows:
@@ -135,6 +144,29 @@ class Store:
                 "INSERT INTO notified VALUES (?, ?) ON CONFLICT (listing_id) "
                 "DO UPDATE SET price = excluded.price WHERE excluded.price < price",
                 listing).rowcount > 0 for listing in listings]
+
+    def claim_alerts(self, today: date, found: list[tuple[str, float]]) -> list[bool]:
+        """For each (key, price): True if it was not seen for a week, or became 5% cheaper."""
+        new = []
+        with closing(self._connect()) as db, db:
+            db.execute("DELETE FROM alerts WHERE day < ?", (today.toordinal() - ALERT_DAYS,))
+            for key, price in found:
+                old = db.execute("SELECT price FROM alerts WHERE key = ?", (key,)).fetchone()
+                new.append(old is None or price <= old[0] * ALERT_AGAIN)
+                db.execute("INSERT OR REPLACE INTO alerts VALUES (?, ?, ?)",
+                           (key, price if new[-1] else old[0], today.toordinal()))
+        return new
+
+    def record_worth(self, day: date, total: float) -> None:
+        """Value of the inventory; the last one of a day stays."""
+        self._write("INSERT OR REPLACE INTO worth VALUES (?, ?)", (day.toordinal(), total))
+
+    def worth(self) -> list[tuple[date, float]]:
+        return [(date.fromordinal(day), total)
+                for day, total in self._read("SELECT day, total FROM worth ORDER BY day")]
+
+    def forget_worth(self) -> None:
+        self._write("DELETE FROM worth")
 
     def get(self, key: str, default: str) -> str:
         rows = self._read("SELECT value FROM settings WHERE key = ?", (key,))
