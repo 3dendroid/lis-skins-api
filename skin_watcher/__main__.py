@@ -11,14 +11,16 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from skin_watcher import autostart
-from skin_watcher.api import ApiError, LisSkins, PriceList, Skinport
+from skin_watcher.api import ApiError, LisSkins, PriceList, Skinport, market_url
 from skin_watcher.checker import Checker, CheckResult
 from skin_watcher.inventory import Inventory
-from skin_watcher.models import Deal, Drop, Offer, Owned, Quote, Sale
+from skin_watcher.models import Deal, Drop, Listing, Offer, Owned, Quote, Sale
 from skin_watcher.scoring import find_deals
 from skin_watcher.steam import Steam
 from skin_watcher.storage import Store
-from skin_watcher.ui import MainWindow, apply_theme, format_discount, open_skin
+from skin_watcher.telegram import Telegram
+from skin_watcher.ui import MainWindow, apply_theme, format_discount, open_skin, run_in_background
+from skin_watcher.updates import newer_version
 
 TOKEN_KEY = "LIS_SKINS_API_TOKEN"
 WEARS = ("(Factory New)", "(Minimal Wear)", "(Field-Tested)", "(Well-Worn)", "(Battle-Scarred)")
@@ -48,6 +50,7 @@ class Services:
         self._prices = PriceList()
         self._steam = Steam(store)
         self._inventory = Inventory()
+        self.telegram = Telegram(self._env)
         values = dotenv_values(self._env) if self._env.exists() else {}
         self.token = values.get(TOKEN_KEY) or ""
 
@@ -97,6 +100,12 @@ class Services:
         quotes = self._prices.quotes()
         return [Owned(item, quotes[item.name].price if item.name in quotes else None,
                       self._skinport.price(item.name)) for item in items]
+
+    def listings(self, name: str) -> list[Listing]:
+        return LisSkins(self.token).search(name, None)
+
+    def newer_version(self) -> int | None:
+        return newer_version()
 
     def steam_sales(self, name: str) -> list[Sale]:
         return self._steam.sales(name)
@@ -158,9 +167,9 @@ def icon() -> QIcon:
 
 
 class Tray(QSystemTrayIcon):
-    def __init__(self, window, on_quit):
+    def __init__(self, window, on_quit, send=lambda text: None):
         super().__init__(icon(), window)
-        self._window = window
+        self._window, self._send = window, send
         self._last: str | None = None  # skin of the last message
         self._menu = QMenu()
         self._menu.addAction("Открыть", self.show_window)
@@ -182,10 +191,12 @@ class Tray(QSystemTrayIcon):
     def _announce(self, name: str, body: str) -> None:
         self._last = name
         self.showMessage(name, body, icon(), 10_000)
+        self._send(f"{name}\n{body}\n{market_url(name)}")
 
     def announce_stop(self, reason: str) -> None:
         self._last = None
         self.showMessage("Проверки остановлены", reason, icon(), 10_000)
+        self._send(f"Проверки остановлены. {reason}")
 
     def show_window(self) -> None:
         self._window.showNormal()
@@ -222,8 +233,14 @@ def main() -> int:
                                 "Программа уже запущена, её значок в трее.")
         return 0
 
-    window = MainWindow(store, Services(folder, store))
-    tray = Tray(window, app.quit)
+    services = Services(folder, store)
+    window = MainWindow(store, services)
+
+    def send(text: str) -> None:
+        run_in_background(lambda: services.telegram.send(text), lambda _: None,
+                          lambda error: window.statusBar().showMessage(str(error)))
+
+    tray = Tray(window, app.quit, send)
     window.notify.connect(tray.announce)
     window.deals_found.connect(tray.announce_deals)
     window.dropped.connect(tray.announce_drops)

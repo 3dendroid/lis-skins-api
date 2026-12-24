@@ -1,5 +1,6 @@
 """Read-only clients for the LIS-SKINS and Skinport price APIs."""
 
+import re
 import threading
 import time
 import urllib.parse
@@ -191,5 +192,7 @@ def _sold_prices(item: dict) -> tuple[float, float] | None:
 
 
 def market_url(name: str) -> str:
-    slug = "-".join(name.replace("|", "").replace("(", "").replace(")", "").lower().split())
+    """Follows the addresses in the LIS-SKINS price list."""
+    slug = re.sub(r"[|()™?龍王]", "", name.lower())
+    slug = re.sub(r"[\s:-]+", "-", slug)
     return f"https://lis-skins.com/market/csgo/{urllib.parse.quote(slug)}/"
