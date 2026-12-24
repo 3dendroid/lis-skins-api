@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from skin_watcher import __main__ as main
 from skin_watcher.api import ApiError
-from skin_watcher.models import Listing, Offer, Quote, Reference, Watch
+from skin_watcher.models import Deal, Drop, Listing, Offer, Quote, Reference, Watch
 
 NAME = "AK-47 | Redline (Field-Tested)"
 
@@ -45,18 +45,18 @@ def test_tray(app, monkeypatch):
     quits, shown, opened = [], [], []
     tray = main.Tray(window, on_quit=lambda: quits.append(1))
     monkeypatch.setattr(tray, "showMessage", lambda *args: shown.append(args[:2]))
-    monkeypatch.setattr(main, "open_listing", opened.append)
+    monkeypatch.setattr(main, "open_skin", opened.append)
 
     best = offer(21, id=2)
     tray.announce([offer(24), best])
     assert shown == [main.message([offer(24), best])]
     tray.messageClicked.emit()
-    assert opened == [best]
+    assert opened == [NAME]
 
     tray.announce_stop("LIS-SKINS не принял токен")
     assert shown[-1] == ("Проверки остановлены", "LIS-SKINS не принял токен")
     tray.messageClicked.emit()
-    assert opened == [best]
+    assert opened == [NAME]
     assert window.isVisible()
     window.hide()
 
@@ -137,12 +137,31 @@ def test_check_works_without_the_price_list(services):
 
 def test_deals_skip_stickers_and_need_skinport(services):
     services._prices = FakePrices({NAME: Quote(20, 3), "Sticker | X": Quote(1, 1)})
-    services._skinport.price = lambda name: 25
+    services._skinport.low_price = lambda name: 25
     assert [d.name for d in services.deals()] == [NAME]
-    assert services.sold_price(NAME) == 25
 
     def broken(name):
         raise ApiError("Skinport: нет связи")
-    services._skinport.price = broken
+    services._skinport.low_price = broken
     with pytest.raises(ApiError):
         services.deals()
+
+
+def test_deal_and_drop_messages():
+    deal = Deal(NAME, 34.25, 42.48, 0.194)
+    assert main.deals_message([deal]) == (NAME, "$34.25, на 19% дешевле обычных продаж")
+    assert main.deals_message([deal, deal])[1].endswith("\nВсего новых находок: 2")
+    drop = Drop(NAME, 900, 1000)
+    assert main.drops_message([drop]) == (NAME, "$900.00, за неделю подешевел на 10%")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows registry")
+def test_autostart(monkeypatch):
+    from skin_watcher import autostart
+    monkeypatch.setattr(autostart, "NAME", "SkinWatcherTest")
+    assert not autostart.is_on()
+    autostart.turn(True)
+    assert autostart.is_on()
+    autostart.turn(False)
+    autostart.turn(False)
+    assert not autostart.is_on()

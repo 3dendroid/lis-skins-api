@@ -10,10 +10,10 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 from skin_watcher import images, ui
 from skin_watcher.api import ApiError, AuthError
 from skin_watcher.checker import CheckResult, WatchResult
-from skin_watcher.models import Deal, Listing, Offer, Quote, Reference, Sale, Watch
+from skin_watcher.models import Deal, Drop, Listing, Offer, Quote, Reference, Sale, Watch
 from skin_watcher.price_chart import PriceChart
 from skin_watcher.storage import Store
-from skin_watcher.ui import MainWindow, WatchDialog, run_in_background
+from skin_watcher.ui import MainWindow, SettingsDialog, WatchDialog, run_in_background
 
 NAME = "AK-47 | Redline (Field-Tested)"
 OTHER = "AK-47 | Fire Serpent (Minimal Wear)"
@@ -573,9 +573,11 @@ def test_deals_within_the_budget(setup):
     runner.finish()  # deals are loaded after the check
     assert "Находки (1)" in text(window)
     assert deal_names(window) == [OTHER]
-    assert "$34.25, на 19% дешевле обычных продаж ($42.48)" in window.deals.item(0).text()
+    assert "$34.25 вместо обычных $42.48: дешевле на $8.23 (19%)" in window.deals.item(0).text()
     window.price_from.setValue(1)
     window.price_to.setValue(1000)
+    assert deal_names(window) == ["Dear", OTHER, "Cheap"]
+    window.deals_order.setCurrentIndex(1)
     assert deal_names(window) == ["Cheap", OTHER, "Dear"]
     assert (store.get("deals_from", ""), store.get("deals_to", "")) == ("1", "1000")
 
@@ -619,3 +621,63 @@ def test_dialog_tells_the_price_that_triggers_a_notification(app):
     assert "до $15.00" in dialog.trigger.text()
     dialog.use_float.setChecked(True)
     assert not dialog.trigger.isVisibleTo(dialog)
+
+
+def refresh_deals(window, runner, services, *deals):
+    services.found = list(deals)
+    window.tabs.setCurrentIndex(1 - window.tabs.currentIndex())
+    runner.finish()
+
+
+def test_only_new_affordable_deals_are_announced(setup):
+    window, store, services, runner, _ = setup
+    store.set("deals_known", "")
+    told = []
+    window.deals_found.connect(told.append)
+    known, new = Deal("Known", 50, 100, 0.5), Deal("New", 50, 100, 0.5)
+    refresh_deals(window, runner, services, known)
+    assert told == []  # the first list is not news
+    refresh_deals(window, runner, services, known, new, Deal("Dear", 500, 900, 0.4),
+                  Deal("Small", 50, 54, 0.07))
+    assert told == [[new]]
+    window.price_to.setValue(1000)
+    refresh_deals(window, runner, services, known, new, Deal("Dear", 500, 900, 0.4))
+    assert len(told) == 1
+    store.set("deal_alerts", "0")
+    refresh_deals(window, runner, services, Deal("Newer", 50, 100, 0.5))
+    assert len(told) == 1
+
+
+def test_price_drop_is_announced_once(setup):
+    window, store, services, runner, watch = setup
+    told = []
+    window.dropped.connect(told.append)
+    lowest = Listing(1, NAME, 94, 0.1, None)
+
+    def result(price):
+        return CheckResult([WatchResult(watch, lowest=lowest, drop=Drop(NAME, price, 100))])
+    check(window, services, runner, result(96))
+    assert told == []
+    assert "за неделю −4%" in text(window)
+    check(window, services, runner, result(94))
+    check(window, services, runner, result(94))
+    assert told == [[Drop(NAME, 94, 100)]]
+    store.set("drop_percent", "0")
+    check(window, services, runner, result(50))
+    assert len(told) == 1
+
+
+def test_lonely_odd_sales_are_left_out_of_the_chart(app):
+    today = date.today()
+    sales = [Sale(today - timedelta(days=i), 1200, 5) for i in range(20, -1, -1)]
+    sales[10] = replace(sales[10], price=0.03, count=1)
+    sales[12] = replace(sales[12], price=600, count=30)
+    chart = PriceChart()
+    chart.show_prices(sales, [], None, today)
+    assert chart.sales == sales[:10] + sales[11:]
+
+
+def test_settings_dialog(app):
+    dialog = SettingsDialog(5, True, False, 0)
+    assert dialog.drop.text() == "не сообщать"
+    assert not dialog.deals.isChecked()

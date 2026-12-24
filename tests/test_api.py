@@ -96,10 +96,12 @@ def test_token_is_checked_on_an_endpoint_that_requires_it(server):
         LisSkins(TOKEN).check_token()
 
 
-def price(name, value, volume=20, week=None, version=None, quarter=None):
+def price(name, value, volume=20, week=None, version=None, quarter=None,
+          week_volume=1):
     """Skinport sales of a skin."""
+    volume = volume if value else 0
     return {"market_hash_name": name, "version": version,
-            "last_7_days": {"median": week, "volume": 1 if week else 0},
+            "last_7_days": {"median": week, "volume": week_volume if week else 0},
             "last_30_days": {"median": value, "volume": volume},
             "last_90_days": {"median": quarter or value, "volume": volume}}
 
@@ -201,12 +203,13 @@ def test_price_list_is_refreshed_every_five_minutes(server):
 
 
 def test_skinport_price_is_what_people_paid(server):
-    server.reply = Response([price("Falling", 50, week=40), price("Rising", 50, week=60),
-                             price("Spike", 50, quarter=30),
-                             price("Rare", 50, volume=9), price("Unsold", None, volume=0)])
+    server.reply = Response([
+        price("Busy", 356, week=476, week_volume=5, quarter=372), price("Thin week", 50, week=90),
+        price("Rare", 50, volume=9), price("Unsold", None)])
     skinport = Skinport()
-    assert [skinport.price(n) for n in ("Falling", "Rising", "Spike", "Rare", "Unsold")] == [
-        40, 50, 30, None, None]
+    assert [skinport.price(n) for n in ("Busy", "Thin week", "Rare", "Unsold", "?")] == [
+        476, 50, None, None, None]
+    assert [skinport.low_price(n) for n in ("Busy", "Thin week", "Rare")] == [356, 50, None]
     assert server.calls[0][0] == "https://api.skinport.com/v1/sales/history"
 
 

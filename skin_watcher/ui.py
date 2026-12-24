@@ -8,10 +8,11 @@ from PySide6.QtCore import QObject, QStringListModel, Qt, QTimer, QUrl, Signal, 
 from PySide6.QtGui import QColor, QDesktopServices, QPalette, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
-    QCheckBox, QCompleter, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame,
+    QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
+from . import autostart
 from .api import AuthError, market_url
 from .checker import CheckResult, WatchResult, next_interval
 from .images import image_url
@@ -22,6 +23,8 @@ from .search import find
 
 OFFERS_PER_SKIN = 5
 MAX_DEALS = 50
+ALERT_DEAL = 0.10
+DEFAULT_DROP = "5"
 DEFAULT_INTERVAL = "5"
 
 STYLE = """
@@ -245,14 +248,18 @@ class WatchDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, interval: int, has_token: bool, parent=None):
+    def __init__(self, interval: int, has_token: bool, deals: bool, drop: int, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройки")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(600)
         self.token = QLineEdit(echoMode=QLineEdit.EchoMode.Password)
         self.token.setPlaceholderText("Сохранён, введите новый для замены" if has_token
                                       else "Токен из профиля LIS-SKINS")
         self.interval = QSpinBox(minimum=1, maximum=120, suffix=" мин", value=interval)
+        self.deals = QCheckBox("Сообщать о новых находках от 10%")
+        self.deals.setChecked(deals)
+        self.drop = QSpinBox(maximum=90, suffix="%", specialValueText="не сообщать", value=drop)
+        self.autostart = QCheckBox("Запускать вместе с Windows")
         buttons = QDialogButtonBox()
         buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
@@ -261,11 +268,18 @@ class SettingsDialog(QDialog):
         form = QFormLayout(self)
         form.addRow("Токен LIS-SKINS", self.token)
         form.addRow("Проверять каждые", self.interval)
+        form.addRow("Сообщать о падении цены за неделю на", self.drop)
+        form.addRow(self.deals)
+        if autostart.available():
+            self.autostart.setChecked(autostart.is_on())
+            form.addRow(self.autostart)
         form.addRow(buttons)
 
 
 class MainWindow(QMainWindow):
     notify = Signal(list)  # new offers of one check
+    deals_found = Signal(list)
+    dropped = Signal(list)
     stopped = Signal(str)  # checks stopped until the user acts
 
     def __init__(self, store, services, run=run_in_background):
@@ -382,12 +396,19 @@ class MainWindow(QMainWindow):
         for widget in (label("Цена от"), self.price_from, label("до"), self.price_to):
             budget.addWidget(widget)
         budget.addStretch()
+        self.deals_order = QComboBox()
+        self.deals_order.addItem("Сначала больше экономия", "money")
+        self.deals_order.addItem("Сначала больше скидка", "percent")
+        self.deals_order.setCurrentIndex(
+            self.deals_order.findData(self._store.get("deals_order", "money")))
+        self.deals_order.currentIndexChanged.connect(self._deals_view_changed)
+        budget.addWidget(self.deals_order)
         self._deals_note = label("Ищу выгодные скины…", "muted")
         self.deals = QListWidget()
         self.deals.itemClicked.connect(
             lambda item: self.show_skin(item.data(Qt.ItemDataRole.UserRole)))
         for box in (self.price_from, self.price_to):
-            box.valueChanged.connect(self._budget_changed)
+            box.valueChanged.connect(self._deals_view_changed)
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.addLayout(budget)
@@ -540,18 +561,36 @@ class MainWindow(QMainWindow):
         def loaded(deals):
             self._deals = deals
             self._show_deals()
+            self._announce_deals()
 
         self._run(self._services.deals, loaded,
                   lambda error: self._deals_note.setText(f"Список не обновился. {error}"))
 
-    def _budget_changed(self) -> None:
+    def _deals_view_changed(self) -> None:
         self._store.set("deals_from", str(self.price_from.value()))
         self._store.set("deals_to", str(self.price_to.value()))
+        self._store.set("deals_order", self.deals_order.currentData())
         self._show_deals()
 
-    def _show_deals(self) -> None:
+    def _announce_deals(self) -> None:
+        good = [d for d in self._deals if d.discount >= ALERT_DEAL]
+        # Deals outside the budget are remembered too, a wider budget is not news.
+        claims = self._store.claim_alerts(date.today(), [(f"deal:{d.name}", d.price) for d in good])
+        affordable = self._affordable()
+        fresh = [d for d, new in zip(good, claims) if new and d in affordable]
+        first_time = not self._store.get("deals_known", "")
+        self._store.set("deals_known", "1")
+        if fresh and not first_time and self._deal_alerts():
+            self.deals_found.emit(fresh)
+
+    def _affordable(self) -> list[Deal]:
         low, high = self.price_from.value(), self.price_to.value()
-        found = [d for d in self._deals if low <= d.price <= high]
+        return [d for d in self._deals if low <= d.price <= high]
+
+    def _show_deals(self) -> None:
+        found = self._affordable()
+        if self.deals_order.currentData() == "money":
+            found.sort(key=lambda d: d.price - d.market)
         self.tabs.setTabText(1, f"Находки ({len(found)})")
         self._deals_note.setText(
             "Самый дешёвый лот LIS-SKINS против обычной цены продажи на Skinport" if found
@@ -559,8 +598,8 @@ class MainWindow(QMainWindow):
         scrolled = self.deals.verticalScrollBar().value()
         self.deals.clear()
         for deal in found[:MAX_DEALS]:
-            item = QListWidgetItem(f"{deal.name}\n${deal.price:.2f}, на {deal.discount * 100:.0f}% "
-                                   f"дешевле обычных продаж (${deal.market:.2f})")
+            item = QListWidgetItem(f"{deal.name}\n${deal.price:.2f} вместо обычных ${deal.market:.2f}: дешевле "
+                                   f"на ${deal.market - deal.price:.2f} ({deal.discount * 100:.0f}%)")
             item.setData(Qt.ItemDataRole.UserRole, deal.name)
             self.deals.addItem(item)
         self.deals.verticalScrollBar().setValue(scrolled)
@@ -774,6 +813,18 @@ class MainWindow(QMainWindow):
         fresh = [o for o, new in zip(offers, claims) if new]
         if fresh:
             self.notify.emit(fresh)
+        self._announce_drops([r for r in check.results if r.watch in watches and r.drop])
+
+    def _announce_drops(self, results: list[WatchResult]) -> None:
+        percent = self._drop_percent()
+        if not percent:
+            return
+        cheaper = [r for r in results if r.drop.share >= percent / 100 - 1e-9]
+        claims = self._store.claim_alerts(
+            date.today(), [(f"drop:{r.watch.id}", r.drop.price) for r in cheaper])
+        fresh = [r.drop for r, new in zip(cheaper, claims) if new]
+        if fresh:
+            self.dropped.emit(sorted(fresh, key=lambda d: -d.share))
 
     def _report(self, problem: str | None) -> None:
         now = datetime.now()
@@ -789,10 +840,22 @@ class MainWindow(QMainWindow):
         self._banner.show()
         self.statusBar().showMessage("Проверки остановлены: нужен токен")
 
+    def _deal_alerts(self) -> bool:
+        return self._store.get("deal_alerts", "1") == "1"
+
+    def _drop_percent(self) -> int:
+        """0 turns these messages off."""
+        return int(self._store.get("drop_percent", DEFAULT_DROP))
+
     def _open_settings(self) -> None:
-        dialog = SettingsDialog(self._base_interval() // 60, self._services.has_token(), self)
+        dialog = SettingsDialog(self._base_interval() // 60, self._services.has_token(),
+                                self._deal_alerts(), self._drop_percent(), self)
         if not dialog.exec():
             return
+        self._store.set("deal_alerts", str(int(dialog.deals.isChecked())))
+        self._store.set("drop_percent", str(dialog.drop.value()))
+        if autostart.available():
+            autostart.turn(dialog.autostart.isChecked())
         if dialog.interval.value() * 60 != self._base:
             self._store.set("interval", str(dialog.interval.value()))
             self._base = self._interval = self._base_interval()
@@ -853,6 +916,9 @@ class MainWindow(QMainWindow):
         text = f"сейчас от ${result.lowest.price:.2f}" if result.lowest else "подходящих лотов нет"
         if result.reference:
             text += f", рынок ${result.reference.price:.2f}"
+        change = round(-result.drop.share * 100) if result.drop else 0
+        if change:
+            text += f", за неделю {'+' if change > 0 else '−'}{abs(change)}%"
         return f"{text} (устарело)" if result.watch.id in self._outdated else text
 
     def _card(self, offer: Offer, outdated: bool) -> QFrame:

@@ -113,3 +113,23 @@ def test_market_prices_are_kept_for_half_a_year(store):
     store.record_market(TODAY - timedelta(days=181), {"AK": 1})
     store.record_market(TODAY, {"AK": 2})
     assert store.market_lows("AK", TODAY - timedelta(days=400)) == [(TODAY, 2)]
+
+
+def test_alerts_repeat_after_a_quiet_week_or_when_cheaper(store):
+    def claim(day, price):
+        return store.claim_alerts(TODAY + timedelta(days=day), [("deal:AK", price)])[0]
+    assert claim(0, 100)
+    assert not claim(0, 100)
+    assert not claim(5, 96)
+    assert not claim(10, 100)  # was there five days ago
+    assert claim(10, 95)
+    assert claim(18, 95)
+
+
+def test_price_a_week_ago(store):
+    watch = store.save_watch(Watch(None, "AK", 50))
+    store.record_min(watch, TODAY - timedelta(days=4), 90)
+    assert store.week_ago(watch, TODAY) is None
+    store.record_min(watch, TODAY - timedelta(days=6), 100)
+    store.record_min(watch, TODAY - timedelta(days=8), 120)
+    assert store.week_ago(watch, TODAY) == 100

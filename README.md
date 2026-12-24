@@ -29,7 +29,9 @@ Closing the window leaves the app in the tray; quit from the tray menu.
 - **Market price:** the lowest of recent Skinport sales, the usual LIS-SKINS price and recent Steam sales. With a float limit, only LIS-SKINS listings within that limit are compared.
 - **Price chart:** Steam sales and the lowest LIS-SKINS price of each day the app was running. LIS-SKINS does not publish past prices, so the app records those of all skins itself (last 180 days, about 60 MB; watched skins are kept longer). Switch between 3 months, half a year and all time; periods over a year are drawn by week. Steam prices are read from its market pages, not an official API, so they may stop working when Steam changes them. Other currencies are converted to dollars at today's rate from [ExchangeRate-API](https://www.exchangerate-api.com).
 - **"предварительно":** fewer than 7 days of price history so far. History grows only while the app runs.
-- **"Находки":** every weapon, knife and glove within your budget whose cheapest LIS-SKINS listing is at least 5% below recent Skinport sales. Skins with fewer than 10 sales a month are skipped.
+- **"Находки":** every weapon, knife and glove within your budget whose cheapest LIS-SKINS listing is at least 5% below recent Skinport sales. Skins with fewer than 10 sales a month are skipped. New ones from 10% are announced.
+- **Price drops:** a watched skin that became 5% cheaper within a week is announced once. This needs about a week of recorded prices.
+- **Settings:** turn these messages on or off, and start the app with Windows (hidden in the tray).
 - **Your data:** `.env` next to the app holds your token in plain text. Do not share the folder.
 
 Run from source with Python 3.12: `pip install -r requirements.txt`, then `python -m skin_watcher`. Tests: `pip install -r requirements-dev.txt`, then `pytest`.

@@ -37,6 +37,18 @@ class Deal:
 
 
 @dataclass(frozen=True)
+class Drop:
+    """A watched skin that costs less than a week ago."""
+    name: str
+    price: float
+    before: float
+
+    @property
+    def share(self) -> float:
+        return 1 - self.price / self.before
+
+
+@dataclass(frozen=True)
 class Sale:
     """Steam sales of one day."""
     day: date
