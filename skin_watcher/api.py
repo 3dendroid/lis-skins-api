@@ -28,6 +28,10 @@ class AuthError(ApiError):
     pass
 
 
+class Forbidden(ApiError):
+    pass
+
+
 class RateLimited(ApiError):
     def __init__(self, site: str, retry_after: int):
         super().__init__(f"{site}: слишком много запросов")
@@ -45,6 +49,8 @@ def fetch(site: str, url: str, headers: dict, params: dict | None = None):
     if response.status_code == 429:
         retry = response.headers.get("retry-after", "")
         raise RateLimited(site, int(retry) if retry.isdigit() else 60)
+    if response.status_code in (401, 403):
+        raise Forbidden(f"{site}: ошибка сервера {response.status_code}")
     if response.status_code != 200:
         raise ApiError(f"{site}: ошибка сервера {response.status_code}")
     return response

@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS history (
     PRIMARY KEY (watch_id, day));
 CREATE TABLE IF NOT EXISTS notified (listing_id INTEGER PRIMARY KEY, price REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, price REAL NOT NULL, day INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS worth (day INTEGER PRIMARY KEY, total REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS skins (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS market (
     skin_id INTEGER NOT NULL, day INTEGER NOT NULL, price REAL NOT NULL,
@@ -155,6 +156,17 @@ class Store:
                 db.execute("INSERT OR REPLACE INTO alerts VALUES (?, ?, ?)",
                            (key, price if new[-1] else old[0], today.toordinal()))
         return new
+
+    def record_worth(self, day: date, total: float) -> None:
+        """Value of the inventory; the last one of a day stays."""
+        self._write("INSERT OR REPLACE INTO worth VALUES (?, ?)", (day.toordinal(), total))
+
+    def worth(self) -> list[tuple[date, float]]:
+        return [(date.fromordinal(day), total)
+                for day, total in self._read("SELECT day, total FROM worth ORDER BY day")]
+
+    def forget_worth(self) -> None:
+        self._write("DELETE FROM worth")
 
     def get(self, key: str, default: str) -> str:
         rows = self._read("SELECT value FROM settings WHERE key = ?", (key,))

@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 from skin_watcher import images, ui
 from skin_watcher.api import ApiError, AuthError
 from skin_watcher.checker import CheckResult, WatchResult
-from skin_watcher.models import Deal, Drop, Listing, Offer, Quote, Reference, Sale, Watch
+from skin_watcher.models import Deal, Drop, Item, Listing, Offer, Owned, Quote, Reference, Sale, Watch
 from skin_watcher.price_chart import PriceChart
 from skin_watcher.storage import Store
 from skin_watcher.ui import MainWindow, SettingsDialog, WatchDialog, run_in_background
@@ -29,7 +29,12 @@ class FakeServices:
         self.token, self.result, self.token_error = "t", CheckResult(), None
         self.steam_error = self.quote_error = None
         self.quotes = {OTHER: Quote(980.2, 130)}
-        self.sold, self.found = {}, []
+        self.sold, self.found, self.owned = {}, [], []
+
+    def inventory(self, link):
+        if isinstance(self.owned, Exception):
+            raise self.owned
+        return self.owned
 
     def sold_price(self, name):
         return self.sold.get(name)
@@ -681,3 +686,50 @@ def test_settings_dialog(app):
     dialog = SettingsDialog(5, True, False, 0)
     assert dialog.drop.text() == "не сообщать"
     assert not dialog.deals.isChecked()
+
+
+def test_inventory_shows_items_and_their_value(setup):
+    window, store, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    services.owned = [Owned(Item("Case", 3, ""), 1.2, 1), Owned(Item(OTHER, 1, ""), 980, None),
+                      Owned(Item("Pin", 1, ""), None, None)]
+    window.profile.setText(" gabe ")
+    window.profile.returnPressed.emit()
+    store.record_worth(date.today() - timedelta(days=7), 1000)
+    runner.finish()
+    rows = [window.owned.item(i).text() for i in range(window.owned.count())]
+    assert rows == [f"{OTHER}\n$980.00: LIS-SKINS от $980.00",
+                    "Case ×3\n$3.00: Skinport $1.00, LIS-SKINS от $1.20", "Pin\nцена неизвестна"]
+    assert "≈ $983.00" in text(window)
+    assert "Предметов: 5, без цены: 1, за неделю −$17.00" in text(window)
+    assert store.get("steam_profile", "") == "gabe"
+    assert store.worth()[-1] == (date.today(), 983)
+    window.owned.itemClicked.emit(window.owned.item(0))
+    runner.finish()
+    assert "LIS-SKINS от $980.20" in text(window)
+
+
+def test_another_profile_starts_a_new_history(setup):
+    window, store, services, runner, _ = setup
+    store.set("steam_profile", "old")
+    store.record_worth(date.today() - timedelta(days=1), 500)
+    window._load_inventory()
+    late, runner.jobs = runner.jobs, []
+    window.profile.setText("new")
+    window.profile.returnPressed.emit()
+    services.owned = [Owned(Item("Case", 1, ""), 1, 1)]
+    runner.finish()
+    services.owned = [Owned(Item("Case", 9, ""), 1, 1)]
+    runner.jobs = late
+    runner.finish()
+    assert store.worth() == [(date.today(), 1)]
+
+
+def test_closed_inventory_is_explained(setup):
+    window, _, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    services.owned = ApiError("Инвентарь закрыт")
+    window.profile.setText("gabe")
+    window.profile.returnPressed.emit()
+    runner.finish()
+    assert "Инвентарь закрыт" in text(window)

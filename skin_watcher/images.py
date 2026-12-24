@@ -14,6 +14,10 @@ def _images() -> dict[str, str]:
     return json.loads(gzip.decompress(MAP.read_bytes()))
 
 
+def icon_url(icon: str) -> str:
+    return PREFIX + icon
+
+
 def image_url(name: str) -> str | None:
     image = _images().get(name)
-    return PREFIX + image if image else None
+    return icon_url(image) if image else None

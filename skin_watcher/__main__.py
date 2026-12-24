@@ -13,7 +13,8 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 from skin_watcher import autostart
 from skin_watcher.api import ApiError, LisSkins, PriceList, Skinport
 from skin_watcher.checker import Checker, CheckResult
-from skin_watcher.models import Deal, Drop, Offer, Quote, Sale
+from skin_watcher.inventory import Inventory
+from skin_watcher.models import Deal, Drop, Offer, Owned, Quote, Sale
 from skin_watcher.scoring import find_deals
 from skin_watcher.steam import Steam
 from skin_watcher.storage import Store
@@ -46,6 +47,7 @@ class Services:
         self._skinport = Skinport()
         self._prices = PriceList()
         self._steam = Steam(store)
+        self._inventory = Inventory()
         values = dotenv_values(self._env) if self._env.exists() else {}
         self.token = values.get(TOKEN_KEY) or ""
 
@@ -89,6 +91,12 @@ class Services:
 
     def sold_price(self, name: str) -> float | None:
         return self._skinport.price(name)
+
+    def inventory(self, link: str) -> list[Owned]:
+        items = self._inventory.items(link)
+        quotes = self._prices.quotes()
+        return [Owned(item, quotes[item.name].price if item.name in quotes else None,
+                      self._skinport.price(item.name)) for item in items]
 
     def steam_sales(self, name: str) -> list[Sale]:
         return self._steam.sales(name)

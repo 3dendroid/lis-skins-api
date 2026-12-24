@@ -49,6 +49,27 @@ class Drop:
 
 
 @dataclass(frozen=True)
+class Item:
+    """Equal items of a Steam inventory."""
+    name: str
+    count: int
+    icon: str
+
+
+@dataclass(frozen=True)
+class Owned:
+    item: Item
+    lis: float | None  # lowest price on LIS-SKINS
+    sold: float | None  # usual sale on Skinport
+
+    @property
+    def value(self) -> float | None:
+        """Of all these items; a sale tells more than an asking price."""
+        price = self.sold or self.lis
+        return price * self.item.count if price else None
+
+
+@dataclass(frozen=True)
 class Sale:
     """Steam sales of one day."""
     day: date

@@ -4,7 +4,7 @@ import threading
 from datetime import date, datetime, timedelta
 
 import shiboken6
-from PySide6.QtCore import QObject, QStringListModel, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QSize, QStringListModel, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QPalette, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
@@ -15,8 +15,8 @@ from PySide6.QtWidgets import (
 from . import autostart
 from .api import AuthError, market_url
 from .checker import CheckResult, WatchResult, next_interval
-from .images import image_url
-from .models import Deal, Offer, Quote, Sale, Watch
+from .images import icon_url, image_url
+from .models import Deal, Offer, Owned, Quote, Sale, Watch
 from .price_chart import PERIODS, PriceChart
 from .scoring import reference_price, steam_price
 from .search import find
@@ -133,6 +133,15 @@ def format_discount(offer: Offer) -> str:
     return f"−{offer.discount * 100:.0f}%"
 
 
+def format_owned(owned: Owned) -> str:
+    if owned.value is None:
+        return "цена неизвестна"
+    prices = [f"Skinport ${owned.sold:.2f}"] if owned.sold else []
+    if owned.lis:
+        prices.append(f"LIS-SKINS от ${owned.lis:.2f}")
+    return f"${owned.value:.2f}: {', '.join(prices)}"
+
+
 def compare(price: float, market: float) -> str:
     """How far a price is from what the skin usually costs."""
     percent = round((price / market - 1) * 100)
@@ -156,24 +165,29 @@ class ImageLoader(QObject):
         self._cache: dict[str, QPixmap] = {}
 
     def load(self, name: str, target: QLabel) -> None:
+        def show(pixmap):
+            if shiboken6.isValid(target):  # the card may be gone by now
+                target.setPixmap(pixmap)
+
         url = image_url(name)
-        if url is None:
-            return
+        if url:
+            self.fetch(url, show)
+
+    def fetch(self, url: str, show) -> None:
         if url in self._cache:
-            target.setPixmap(self._cache[url])
+            show(self._cache[url])
             return
         reply = self._network.get(QNetworkRequest(QUrl(url)))
-        reply.finished.connect(lambda: self._show(reply, url, target))
+        reply.finished.connect(lambda: self._loaded(reply, url, show))
 
-    def _show(self, reply: QNetworkReply, url: str, target: QLabel) -> None:
+    def _loaded(self, reply: QNetworkReply, url: str, show) -> None:
         pixmap = QPixmap()
         if reply.error() == QNetworkReply.NetworkError.NoError and pixmap.loadFromData(
                 reply.readAll()):
             pixmap = pixmap.scaled(112, 84, Qt.AspectRatioMode.KeepAspectRatio,
                                    Qt.TransformationMode.SmoothTransformation)
             self._cache[url] = pixmap
-            if shiboken6.isValid(target):  # the card may be gone by now
-                target.setPixmap(pixmap)
+            show(pixmap)
         reply.deleteLater()
 
 
@@ -312,6 +326,7 @@ class MainWindow(QMainWindow):
         self._show_results()
         self._load_names()
         self._load_deals()
+        self._load_inventory()
         self.start_check()
 
     # Layout
@@ -373,6 +388,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._scroll, "")
         self.tabs.addTab(self._build_deals(), "Находки")
         self.tabs.setCornerWidget(corner)
+        self.tabs.addTab(self._build_inventory(), "Инвентарь")
         self.tabs.currentChanged.connect(self._load_deals)
         right.addWidget(self._banner)
         right.addWidget(self.tabs, 1)
@@ -414,6 +430,32 @@ class MainWindow(QMainWindow):
         layout.addLayout(budget)
         layout.addWidget(self._deals_note)
         layout.addWidget(self.deals, 1)
+        return page
+
+    def _build_inventory(self) -> QWidget:
+        self.profile = QLineEdit(self._store.get("steam_profile", ""))
+        self.profile.setPlaceholderText("Ссылка на ваш профиль Steam")
+        self.profile.returnPressed.connect(self._profile_entered)
+        show = QPushButton("Показать")
+        show.clicked.connect(self._profile_entered)
+        row = QHBoxLayout()
+        row.addWidget(self.profile, 1)
+        row.addWidget(show)
+        self._worth = label("", "price")
+        self._worth_note = label("Инвентарь должен быть открыт для всех в настройках "
+                                 "приватности Steam", "muted")
+        self._worth_note.setWordWrap(True)
+        self.owned = QListWidget()
+        self.owned.setIconSize(QSize(56, 42))
+        self.owned.itemClicked.connect(
+            lambda item: self.show_skin(item.data(Qt.ItemDataRole.UserRole)))
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addLayout(row)
+        layout.addWidget(self._worth)
+        layout.addWidget(self._worth_note)
+        layout.addWidget(self.owned, 1)
+        self._worth.hide()
         return page
 
     def _build_skin_card(self) -> QFrame:
@@ -603,6 +645,66 @@ class MainWindow(QMainWindow):
             item.setData(Qt.ItemDataRole.UserRole, deal.name)
             self.deals.addItem(item)
         self.deals.verticalScrollBar().setValue(scrolled)
+
+    # Inventory
+
+    def _profile_entered(self) -> None:
+        link = self.profile.text().strip()
+        if link != self._store.get("steam_profile", ""):
+            self._store.set("steam_profile", link)
+            self._store.forget_worth()
+            self._worth.hide()
+            self.owned.clear()
+        if link:
+            self._worth_note.setText("Загружаю инвентарь…")
+        self._load_inventory()
+
+    def _load_inventory(self) -> None:
+        link = self._store.get("steam_profile", "")
+        if not link:
+            return
+
+        def of_this_profile(action):
+            return lambda value: (link == self._store.get("steam_profile", "")) and action(value)
+
+        self._run(lambda: self._services.inventory(link), of_this_profile(self._show_inventory),
+                  of_this_profile(lambda error: self._worth_note.setText(str(error))))
+
+    def _show_inventory(self, owned: list[Owned]) -> None:
+        total = sum(o.value or 0 for o in owned)
+        today = date.today()
+        self._store.record_worth(today, total)
+        self._worth.setText(f"≈ ${total:.2f}")
+        self._worth.show()
+        notes = [f"Предметов: {sum(o.item.count for o in owned)}"]
+        if unknown := sum(o.value is None for o in owned):
+            notes.append(f"без цены: {unknown}")
+        history = self._store.worth()
+        for text, days in (("за день", 1), ("за неделю", 7), ("за месяц", 30)):
+            before = [value for day, value in history if day == today - timedelta(days=days)]
+            if before:
+                change = total - before[0]
+                notes.append(f"{text} {'−' if change < 0 else '+'}${abs(change):.2f}")
+        self._worth_note.setText(", ".join(notes) + ". Комиссия при продаже не учтена")
+
+        scrolled = self.owned.verticalScrollBar().value()
+        self.owned.clear()
+        for one in sorted(owned, key=lambda o: -(o.value or 0)):
+            count = f" ×{one.item.count}" if one.item.count > 1 else ""
+            row = QListWidgetItem(f"{one.item.name}{count}\n{format_owned(one)}")
+            row.setData(Qt.ItemDataRole.UserRole, one.item.name)
+            self.owned.addItem(row)
+            if one.item.icon:
+                self._images.fetch(icon_url(one.item.icon), self._picture_of(one.item.name))
+        self.owned.verticalScrollBar().setValue(scrolled)
+
+    def _picture_of(self, name: str):
+        # The list may be filled again before the picture comes, so the row is looked up then.
+        def show(pixmap):
+            for i in range(self.owned.count()):
+                if self.owned.item(i).data(Qt.ItemDataRole.UserRole) == name:
+                    self.owned.item(i).setIcon(pixmap)
+        return show
 
     # Skin card
 
@@ -804,6 +906,7 @@ class MainWindow(QMainWindow):
             self._load_skin()  # mostly cached
         self._draw_skin()
         self._load_deals()
+        self._load_inventory()
 
         watches = self._store.watches()
         offers = [o for r in check.results if r.watch in watches

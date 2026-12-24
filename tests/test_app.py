@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from skin_watcher import __main__ as main
 from skin_watcher.api import ApiError
-from skin_watcher.models import Deal, Drop, Listing, Offer, Quote, Reference, Watch
+from skin_watcher.models import Deal, Drop, Item, Owned, Listing, Offer, Quote, Reference, Watch
 
 NAME = "AK-47 | Redline (Field-Tested)"
 
@@ -165,3 +165,11 @@ def test_autostart(monkeypatch):
     autostart.turn(False)
     autostart.turn(False)
     assert not autostart.is_on()
+
+
+def test_inventory_gets_both_prices(services):
+    case, pin = Item("Case", 2, ""), Item("Pin", 1, "")
+    services._inventory.items = lambda link: [case, pin]
+    services._prices = FakePrices({"Case": Quote(1.2, 5)})
+    services._skinport.price = {"Case": 1}.get
+    assert services.inventory("x") == [Owned(case, 1.2, 1), Owned(pin, None, None)]
