@@ -42,14 +42,15 @@ def test_message_for_several_offers_names_the_best():
 
 def test_tray(app, monkeypatch):
     window = QWidget()
-    quits, shown, opened = [], [], []
-    tray = main.Tray(window, on_quit=lambda: quits.append(1))
+    quits, shown, opened, sent = [], [], [], []
+    tray = main.Tray(window, on_quit=lambda: quits.append(1), send=sent.append)
     monkeypatch.setattr(tray, "showMessage", lambda *args: shown.append(args[:2]))
     monkeypatch.setattr(main, "open_skin", opened.append)
 
     best = offer(21, id=2)
     tray.announce([offer(24), best])
     assert shown == [main.message([offer(24), best])]
+    assert sent == [f"{NAME}\n{shown[0][1]}\n{main.market_url(NAME)}"]
     tray.messageClicked.emit()
     assert opened == [NAME]
 

@@ -28,6 +28,9 @@ jobs:
       - run: pytest -q
         env:
           QT_QPA_PLATFORM: offscreen
+      - name: Write the build number into the app
+        shell: bash
+        run: echo "NUMBER = ${{ github.run_number }}" > skin_watcher/version.py
       - run: pyinstaller --noconfirm skin_watcher.spec
       - name: Check that the app starts and contains the image map
         shell: pwsh
@@ -42,3 +45,19 @@ jobs:
         with:
           name: SkinWatcher
           path: dist/SkinWatcher.exe
+
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: SkinWatcher
+      - run: gh release create "v${{ github.run_number }}" SkinWatcher.exe --title "Skin Watcher ${{ github.run_number }}" --target "$GITHUB_SHA" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

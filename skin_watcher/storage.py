@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS history (
 CREATE TABLE IF NOT EXISTS notified (listing_id INTEGER PRIMARY KEY, price REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, price REAL NOT NULL, day INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS worth (day INTEGER PRIMARY KEY, total REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS hidden (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS costs (name TEXT PRIMARY KEY, price REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS skins (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS market (
     skin_id INTEGER NOT NULL, day INTEGER NOT NULL, price REAL NOT NULL,
@@ -167,6 +169,25 @@ class Store:
 
     def forget_worth(self) -> None:
         self._write("DELETE FROM worth")
+
+    def hide(self, name: str) -> None:
+        self._write("INSERT OR IGNORE INTO hidden VALUES (?)", (name,))
+
+    def hidden(self) -> set[str]:
+        return {name for name, in self._read("SELECT name FROM hidden")}
+
+    def unhide_all(self) -> None:
+        self._write("DELETE FROM hidden")
+
+    def set_cost(self, name: str, price: float) -> None:
+        """What the user paid for one item; 0 forgets it."""
+        if price:
+            self._write("INSERT OR REPLACE INTO costs VALUES (?, ?)", (name, price))
+        else:
+            self._write("DELETE FROM costs WHERE name = ?", (name,))
+
+    def costs(self) -> dict[str, float]:
+        return dict(self._read("SELECT name, price FROM costs"))
 
     def get(self, key: str, default: str) -> str:
         rows = self._read("SELECT value FROM settings WHERE key = ?", (key,))

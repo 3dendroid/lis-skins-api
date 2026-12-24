@@ -8,18 +8,21 @@ from PySide6.QtCore import QObject, QSize, QStringListModel, Qt, QTimer, QUrl, S
 from PySide6.QtGui import QColor, QDesktopServices, QPalette, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-    QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
+    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox,
+    QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QScrollArea,
+    QSpinBox, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import autostart
 from .api import AuthError, market_url
 from .checker import CheckResult, WatchResult, next_interval
 from .images import icon_url, image_url
-from .models import Deal, Offer, Owned, Quote, Sale, Watch
+from .kinds import KINDS, kind_of
+from .models import Deal, Listing, Offer, Owned, Quote, Sale, Watch
 from .price_chart import PERIODS, PriceChart
 from .scoring import reference_price, steam_price
 from .search import find
+from .updates import DOWNLOAD
 
 OFFERS_PER_SKIN = 5
 MAX_DEALS = 50
@@ -38,6 +41,8 @@ QLabel#warning { color: #f0b35a; }
 QFrame#card { background: #20232a; border-radius: 8px; }
 QFrame#banner { background: #3a2f1c; border-radius: 8px; }
 QListWidget { background: #20232a; border: none; border-radius: 8px; padding: 4px; }
+QTableWidget { background: #20232a; border: none; gridline-color: #2f3542; }
+QHeaderView::section { background: #2f3542; border: none; padding: 5px; }
 QListWidget::item { padding: 8px; border-radius: 6px; }
 QListWidget::item:selected { background: #2f3542; color: #ffffff; }
 QPushButton { background: #2f3542; border: none; border-radius: 6px; padding: 7px 14px; }
@@ -133,12 +138,20 @@ def format_discount(offer: Offer) -> str:
     return f"−{offer.discount * 100:.0f}%"
 
 
-def format_owned(owned: Owned) -> str:
+def format_change(change: float) -> str:
+    return f"{'−' if change < 0 else '+'}${abs(change):.2f}"
+
+
+def format_owned(owned: Owned, cost: float | None = None) -> str:
     if owned.value is None:
         return "цена неизвестна"
     prices = [f"Skinport ${owned.sold:.2f}"] if owned.sold else []
     if owned.lis:
         prices.append(f"LIS-SKINS от ${owned.lis:.2f}")
+    if cost:
+        paid = cost * owned.item.count
+        percent = (owned.value / paid - 1) * 100
+        prices.append(f"куплено по ${cost:.2f}, {format_change(owned.value - paid)} ({percent:+.0f}%)")
     return f"${owned.value:.2f}: {', '.join(prices)}"
 
 
@@ -189,6 +202,17 @@ class ImageLoader(QObject):
             self._cache[url] = pixmap
             show(pixmap)
         reply.deleteLater()
+
+
+class SortedItem(QTableWidgetItem):
+    """A table cell sorted by its value, not by its text."""
+
+    def __init__(self, text: str, value):
+        super().__init__(text)
+        self._value = value
+
+    def __lt__(self, other) -> bool:
+        return self._value < other._value
 
 
 class WatchDialog(QDialog):
@@ -262,7 +286,8 @@ class WatchDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, interval: int, has_token: bool, deals: bool, drop: int, parent=None):
+    def __init__(self, interval: int, has_token: bool, deals: bool, drop: int,
+                 telegram: bool, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройки")
         self.setMinimumWidth(600)
@@ -274,6 +299,13 @@ class SettingsDialog(QDialog):
         self.deals.setChecked(deals)
         self.drop = QSpinBox(maximum=90, suffix="%", specialValueText="не сообщать", value=drop)
         self.autostart = QCheckBox("Запускать вместе с Windows")
+        self.telegram = QCheckBox("Присылать уведомления в Telegram")
+        self.telegram.setChecked(telegram)
+        self.bot = QLineEdit(echoMode=QLineEdit.EchoMode.Password)
+        self.bot.setPlaceholderText("Сохранён, введите новый для замены" if telegram
+                                    else "Токен вашего бота из @BotFather")
+        self.bot.setEnabled(telegram)
+        self.telegram.toggled.connect(self.bot.setEnabled)
         buttons = QDialogButtonBox()
         buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
         buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
@@ -287,6 +319,8 @@ class SettingsDialog(QDialog):
         if autostart.available():
             self.autostart.setChecked(autostart.is_on())
             form.addRow(self.autostart)
+        form.addRow(self.telegram)
+        form.addRow("Токен бота", self.bot)
         form.addRow(buttons)
 
 
@@ -314,6 +348,8 @@ class MainWindow(QMainWindow):
         self._sales: list[Sale] = []
         self._sold: float | None = None  # on Skinport
         self._deals: list[Deal] = []
+        self._owned: list[Owned] = []
+        self._update_day: date | None = None
         self._images = ImageLoader(self)
         self._base = self._interval = self._base_interval()
         self.timer = QTimer(self, singleShot=True)
@@ -327,6 +363,7 @@ class MainWindow(QMainWindow):
         self._load_names()
         self._load_deals()
         self._load_inventory()
+        self._look_for_update()
         self.start_check()
 
     # Layout
@@ -382,6 +419,18 @@ class MainWindow(QMainWindow):
         banner.addWidget(enter)
         self._banner.hide()
 
+        self._update = QFrame(objectName="banner")
+        update = QHBoxLayout(self._update)
+        update.addWidget(label("Вышла новая версия программы"))
+        update.addStretch()
+        download = QPushButton("Скачать", objectName="primary")
+        download.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(DOWNLOAD)))
+        later = QPushButton("Скрыть")
+        later.clicked.connect(self._update.hide)
+        update.addWidget(download)
+        update.addWidget(later)
+        self._update.hide()
+
         self._scroll = QScrollArea(widgetResizable=True)
         right = QVBoxLayout()
         self.tabs = QTabWidget()
@@ -390,6 +439,7 @@ class MainWindow(QMainWindow):
         self.tabs.setCornerWidget(corner)
         self.tabs.addTab(self._build_inventory(), "Инвентарь")
         self.tabs.currentChanged.connect(self._load_deals)
+        right.addWidget(self._update)
         right.addWidget(self._banner)
         right.addWidget(self.tabs, 1)
         right.addWidget(self._build_skin_card())
@@ -411,6 +461,12 @@ class MainWindow(QMainWindow):
         budget = QHBoxLayout()
         for widget in (label("Цена от"), self.price_from, label("до"), self.price_to):
             budget.addWidget(widget)
+        self.deals_kind = QComboBox()
+        for kind in ("Все типы", *KINDS):
+            self.deals_kind.addItem(kind)
+        self.deals_kind.setCurrentText(self._store.get("deals_kind", "Все типы"))
+        self.deals_kind.currentIndexChanged.connect(self._deals_view_changed)
+        budget.addWidget(self.deals_kind)
         budget.addStretch()
         self.deals_order = QComboBox()
         self.deals_order.addItem("Сначала больше экономия", "money")
@@ -430,6 +486,19 @@ class MainWindow(QMainWindow):
         layout.addLayout(budget)
         layout.addWidget(self._deals_note)
         layout.addWidget(self.deals, 1)
+        self._hide_deal = QPushButton("Не показывать этот скин")
+        self._hide_deal.clicked.connect(self._hide_selected_deal)
+        self._unhide = QPushButton()
+        self._unhide.clicked.connect(self._unhide_deals)
+        self.deals.itemSelectionChanged.connect(
+            lambda: self._hide_deal.setEnabled(bool(self.deals.selectedItems())))
+        self._hide_deal.setEnabled(False)
+        self._unhide.hide()
+        buttons = QHBoxLayout()
+        buttons.addWidget(self._hide_deal)
+        buttons.addWidget(self._unhide)
+        buttons.addStretch()
+        layout.addLayout(buttons)
         return page
 
     def _build_inventory(self) -> QWidget:
@@ -455,6 +524,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._worth)
         layout.addWidget(self._worth_note)
         layout.addWidget(self.owned, 1)
+        self._cost = QPushButton("Указать цену покупки")
+        self._cost.clicked.connect(self._ask_cost)
+        self._cost.setEnabled(False)
+        self.owned.itemSelectionChanged.connect(
+            lambda: self._cost.setEnabled(bool(self.owned.selectedItems())))
+        layout.addWidget(self._cost, 0, Qt.AlignmentFlag.AlignLeft)
         self._worth.hide()
         return page
 
@@ -484,21 +559,51 @@ class MainWindow(QMainWindow):
         row.addWidget(site)
         row.addWidget(self.follow)
         self.chart = PriceChart()
-        self.chart.setFixedHeight(210)
-        periods = QHBoxLayout()
-        periods.addStretch()
-        for text, days in PERIODS.items():
-            button = QPushButton(text, objectName="period")
-            button.setCheckable(True)
-            button.setAutoExclusive(True)
-            button.setChecked(days == self.chart.days)
-            button.clicked.connect(lambda _, days=days: self.chart.set_period(days))
+        self.lots = QTableWidget(0, 3)
+        self.lots.setHorizontalHeaderLabels(["Цена", "Float", "Обмен"])
+        self.lots.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.lots.verticalHeader().hide()
+        self.lots.horizontalHeader().setSortIndicator(0, Qt.SortOrder.AscendingOrder)
+        self.lots.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.lots.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._lots_note = label("", "muted")
+        lots_page = QWidget()
+        lots_layout = QVBoxLayout(lots_page)
+        lots_layout.setContentsMargins(0, 0, 0, 0)
+        lots_layout.addWidget(self._lots_note)
+        lots_layout.addWidget(self.lots, 1)
+        self._views = QStackedWidget()
+        self._views.setFixedHeight(210)
+        self._views.addWidget(self.chart)
+        self._views.addWidget(lots_page)
+
+        self._period_buttons = QWidget()
+        periods = QHBoxLayout(self._period_buttons)
+        periods.setContentsMargins(0, 0, 0, 0)
+        for button in self._switch(PERIODS, self.chart.days, self.chart.set_period):
             periods.addWidget(button)
+        views = QHBoxLayout()
+        for button in self._switch({"График": 0, "Лоты": 1}, 0, self._show_view):
+            views.addWidget(button)
+        views.addStretch()
+        views.addWidget(self._period_buttons)
         layout = QVBoxLayout(self._skin_card)
         layout.addLayout(row)
-        layout.addLayout(periods)
-        layout.addWidget(self.chart)
+        layout.addLayout(views)
+        layout.addWidget(self._views)
         return self._skin_card
+
+    def _switch(self, options: dict, chosen, choose) -> list[QPushButton]:
+        """Buttons of which exactly one is pressed."""
+        group, buttons = QButtonGroup(self), []
+        for text, value in options.items():
+            button = QPushButton(text, objectName="period")
+            button.setCheckable(True)
+            button.setChecked(value == chosen)
+            button.clicked.connect(lambda _, value=value: choose(value))
+            group.addButton(button)
+            buttons.append(button)
+        return buttons
 
     def closeEvent(self, event) -> None:
         """The app keeps watching from the tray."""
@@ -597,6 +702,14 @@ class MainWindow(QMainWindow):
             self._found = False
             self.save_watch(dialog.watch())
 
+    def _look_for_update(self) -> None:
+        """Once a day."""
+        if self._update_day != date.today():
+            self._update_day = date.today()
+            self._run(self._services.newer_version,
+                      lambda number: self._update.setVisible(number is not None),
+                      lambda error: None)
+
     # Deals among all skins
 
     def _load_deals(self) -> None:
@@ -612,31 +725,46 @@ class MainWindow(QMainWindow):
         self._store.set("deals_from", str(self.price_from.value()))
         self._store.set("deals_to", str(self.price_to.value()))
         self._store.set("deals_order", self.deals_order.currentData())
+        self._store.set("deals_kind", self.deals_kind.currentText())
+        self._show_deals()
+
+    def _hide_selected_deal(self) -> None:
+        for item in self.deals.selectedItems():
+            self._store.hide(item.data(Qt.ItemDataRole.UserRole))
+        self._show_deals()
+
+    def _unhide_deals(self) -> None:
+        self._store.unhide_all()
         self._show_deals()
 
     def _announce_deals(self) -> None:
         good = [d for d in self._deals if d.discount >= ALERT_DEAL]
-        # Deals outside the budget are remembered too, a wider budget is not news.
+        # Filtered out deals are remembered too, a wider filter is not news.
         claims = self._store.claim_alerts(date.today(), [(f"deal:{d.name}", d.price) for d in good])
-        affordable = self._affordable()
-        fresh = [d for d, new in zip(good, claims) if new and d in affordable]
+        wanted = self._wanted()
+        fresh = [d for d, new in zip(good, claims) if new and d in wanted]
         first_time = not self._store.get("deals_known", "")
         self._store.set("deals_known", "1")
         if fresh and not first_time and self._deal_alerts():
             self.deals_found.emit(fresh)
 
-    def _affordable(self) -> list[Deal]:
+    def _wanted(self) -> list[Deal]:
         low, high = self.price_from.value(), self.price_to.value()
-        return [d for d in self._deals if low <= d.price <= high]
+        any_kind, hidden = self.deals_kind.currentIndex() == 0, self._store.hidden()
+        return [d for d in self._deals if low <= d.price <= high and d.name not in hidden
+                and (any_kind or kind_of(d.name) == self.deals_kind.currentText())]
 
     def _show_deals(self) -> None:
-        found = self._affordable()
+        found = self._wanted()
         if self.deals_order.currentData() == "money":
             found.sort(key=lambda d: d.price - d.market)
         self.tabs.setTabText(1, f"Находки ({len(found)})")
         self._deals_note.setText(
             "Самый дешёвый лот LIS-SKINS против обычной цены продажи на Skinport" if found
-            else "Сейчас ничего выгодного за эту цену нет")
+            else "Сейчас ничего выгодного с такими условиями нет")
+        hidden = len(self._store.hidden())
+        self._unhide.setText(f"Вернуть скрытые ({hidden})")
+        self._unhide.setVisible(hidden > 0)
         scrolled = self.deals.verticalScrollBar().value()
         self.deals.clear()
         for deal in found[:MAX_DEALS]:
@@ -670,7 +798,26 @@ class MainWindow(QMainWindow):
         self._run(lambda: self._services.inventory(link), of_this_profile(self._show_inventory),
                   of_this_profile(lambda error: self._worth_note.setText(str(error))))
 
+    def _ask_cost(self) -> None:
+        name = self.owned.selectedItems()[0].data(Qt.ItemDataRole.UserRole)
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("Цена покупки")
+        dialog.setLabelText(f"{name}\nСколько вы заплатили за одну штуку, $ (0, чтобы убрать)")
+        dialog.setInputMode(QInputDialog.InputMode.DoubleInput)
+        dialog.setDoubleRange(0, 100000)
+        dialog.setDoubleDecimals(2)
+        dialog.setDoubleValue(self._store.costs().get(name, 0))
+        dialog.setOkButtonText("Сохранить")
+        dialog.setCancelButtonText("Отмена")
+        if dialog.exec():
+            self.save_cost(name, dialog.doubleValue())
+
+    def save_cost(self, name: str, price: float) -> None:
+        self._store.set_cost(name, price)
+        self._show_inventory(self._owned)
+
     def _show_inventory(self, owned: list[Owned]) -> None:
+        self._owned, costs = owned, self._store.costs()
         total = sum(o.value or 0 for o in owned)
         today = date.today()
         self._store.record_worth(today, total)
@@ -683,15 +830,19 @@ class MainWindow(QMainWindow):
         for text, days in (("за день", 1), ("за неделю", 7), ("за месяц", 30)):
             before = [value for day, value in history if day == today - timedelta(days=days)]
             if before:
-                change = total - before[0]
-                notes.append(f"{text} {'−' if change < 0 else '+'}${abs(change):.2f}")
-        self._worth_note.setText(", ".join(notes) + ". Комиссия при продаже не учтена")
+                notes.append(f"{text} {format_change(total - before[0])}")
+        note = ", ".join(notes) + ". Комиссия при продаже не учтена"
+        bought = [o for o in owned if o.value is not None and o.item.name in costs]
+        if bought:
+            profit = sum(o.value - costs[o.item.name] * o.item.count for o in bought)
+            note += f". С учётом цен покупки: {format_change(profit)}"
+        self._worth_note.setText(note)
 
         scrolled = self.owned.verticalScrollBar().value()
         self.owned.clear()
         for one in sorted(owned, key=lambda o: -(o.value or 0)):
             count = f" ×{one.item.count}" if one.item.count > 1 else ""
-            row = QListWidgetItem(f"{one.item.name}{count}\n{format_owned(one)}")
+            row = QListWidgetItem(f"{one.item.name}{count}\n{format_owned(one, costs.get(one.item.name))}")
             row.setData(Qt.ItemDataRole.UserRole, one.item.name)
             self.owned.addItem(row)
             if one.item.icon:
@@ -714,6 +865,8 @@ class MainWindow(QMainWindow):
             self._skin_note.setText("")
             self._skin_price.setText("Загружаю цену…")
             self._skin_picture.clear()
+            self.lots.setRowCount(0)
+            self._lots_note.setText("Загружаю лоты…")
             if name:
                 self._images.load(name, self._skin_picture)
                 self._load_skin()
@@ -721,6 +874,8 @@ class MainWindow(QMainWindow):
 
     def _load_skin(self) -> None:
         name = self._skin
+        if self._views.currentIndex() == 1:
+            self._load_lots()
 
         def for_this_skin(action):
             def react(value):
@@ -747,6 +902,41 @@ class MainWindow(QMainWindow):
                   lambda error: None)  # the market price then comes from the other sources
         self._run(lambda: self._services.steam_sales(name), for_this_skin(sold),
                   for_this_skin(lambda error: self._skin_note.setText(str(error))))
+
+    def _show_view(self, index: int) -> None:
+        self._views.setCurrentIndex(index)
+        self._period_buttons.setVisible(index == 0)
+        if index == 1:
+            self._load_lots()
+
+    def _load_lots(self) -> None:
+        name = self._skin
+        if not self._services.has_token():
+            self._lots_note.setText("Чтобы видеть лоты, нужен токен LIS-SKINS")
+            return
+
+        def loaded(listings):
+            if name == self._skin:
+                self._show_lots(listings)
+
+        def failed(error):
+            if name == self._skin:
+                self._lots_note.setText(str(error))
+
+        self._run(lambda: self._services.listings(name), loaded, failed)
+
+    def _show_lots(self, listings: list[Listing]) -> None:
+        self._lots_note.setText(f"Самые дешёвые лоты: {len(listings)}. Нажмите на заголовок, "
+                                "чтобы отсортировать" if listings else "Лотов сейчас нет")
+        self.lots.setSortingEnabled(False)
+        self.lots.setRowCount(len(listings))
+        for row, x in enumerate(listings):
+            self.lots.setItem(row, 0, SortedItem(f"${x.price:.2f}", x.price))
+            self.lots.setItem(row, 1, SortedItem(
+                format_float(x.float_value).removeprefix("float "),
+                x.float_value if x.float_value is not None else 2.0))
+            self.lots.setItem(row, 2, SortedItem(format_lock(x.unlock_at), x.unlock_at or ""))
+        self.lots.setSortingEnabled(True)
 
     def _market(self) -> float | None:
         """Usual price of the shown skin with any float."""
@@ -907,6 +1097,7 @@ class MainWindow(QMainWindow):
         self._draw_skin()
         self._load_deals()
         self._load_inventory()
+        self._look_for_update()
 
         watches = self._store.watches()
         offers = [o for r in check.results if r.watch in watches
@@ -952,7 +1143,8 @@ class MainWindow(QMainWindow):
 
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self._base_interval() // 60, self._services.has_token(),
-                                self._deal_alerts(), self._drop_percent(), self)
+                                self._deal_alerts(), self._drop_percent(),
+                                self._services.telegram.has_token, self)
         if not dialog.exec():
             return
         self._store.set("deal_alerts", str(int(dialog.deals.isChecked())))
@@ -967,6 +1159,19 @@ class MainWindow(QMainWindow):
         token = dialog.token.text().strip()
         if token:
             self.apply_token(token)
+        self.apply_telegram(dialog.telegram.isChecked(), dialog.bot.text().strip())
+
+    def apply_telegram(self, on: bool, token: str) -> None:
+        telegram = self._services.telegram
+        if not on:
+            telegram.disconnect()
+        elif token or not telegram.ready:
+            if not token and not telegram.has_token:
+                self.statusBar().showMessage("Telegram: введите токен бота")
+                return
+            self._run(lambda: telegram.connect(token),
+                      lambda _: self.statusBar().showMessage("Telegram подключён"),
+                      lambda error: self.statusBar().showMessage(str(error)))
 
     def apply_token(self, token: str) -> None:
         self.statusBar().showMessage("Проверяю токен…")

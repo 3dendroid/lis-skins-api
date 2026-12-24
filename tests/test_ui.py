@@ -24,12 +24,35 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
+class FakeTelegram:
+    def __init__(self):
+        self.has_token = self.ready = False
+        self.calls = []
+
+    def connect(self, token):
+        self.calls.append(token)
+        self.has_token = self.ready = True
+
+    def disconnect(self):
+        self.calls.append("off")
+
+
 class FakeServices:
     def __init__(self):
         self.token, self.result, self.token_error = "t", CheckResult(), None
         self.steam_error = self.quote_error = None
         self.quotes = {OTHER: Quote(980.2, 130)}
         self.sold, self.found, self.owned = {}, [], []
+        self.lots, self.update = [], None
+        self.telegram = FakeTelegram()
+
+    def listings(self, name):
+        if isinstance(self.lots, Exception):
+            raise self.lots
+        return self.lots
+
+    def newer_version(self):
+        return self.update
 
     def inventory(self, link):
         if isinstance(self.owned, Exception):
@@ -683,9 +706,12 @@ def test_lonely_odd_sales_are_left_out_of_the_chart(app):
 
 
 def test_settings_dialog(app):
-    dialog = SettingsDialog(5, True, False, 0)
+    dialog = SettingsDialog(5, True, False, 0, False)
     assert dialog.drop.text() == "не сообщать"
     assert not dialog.deals.isChecked()
+    assert not dialog.bot.isEnabled()
+    dialog.telegram.setChecked(True)
+    assert dialog.bot.isEnabled()
 
 
 def test_inventory_shows_items_and_their_value(setup):
@@ -733,3 +759,117 @@ def test_closed_inventory_is_explained(setup):
     window.profile.returnPressed.emit()
     runner.finish()
     assert "Инвентарь закрыт" in text(window)
+
+
+def view_button(window, name):
+    return next(b for b in window.findChildren(QPushButton) if b.text() == name)
+
+
+def test_lots_of_the_skin(setup):
+    window, _, services, runner, _ = setup
+    services.lots = [Listing(1, NAME, 9.5, 0.31, None), Listing(2, NAME, 10, 0.16, "2026-12-29T07:00:00Z"),
+                     Listing(3, NAME, 100, None, None)]
+    view_button(window, "Лоты").click()
+    runner.finish()
+
+    def column(i):
+        return [window.lots.item(row, i).text() for row in range(window.lots.rowCount())]
+
+    assert column(0) == ["$9.50", "$10.00", "$100.00"]
+    assert column(2) == ["без блокировки", "блокировка до 29.12", "без блокировки"]
+    window.lots.sortItems(1)
+    assert column(1) == ["0.16", "0.31", "неизвестен"]
+    assert "Самые дешёвые лоты: 3" in text(window)
+
+
+def test_lots_follow_the_selected_skin(setup):
+    window, _, services, runner, _ = setup
+    services.lots = [Listing(1, NAME, 9.5, 0.31, None)]
+    view_button(window, "Лоты").click()
+    late, runner.jobs = runner.jobs, []
+    window.show_skin(OTHER)
+    services.lots = []
+    runner.finish()
+    services.lots = [Listing(1, NAME, 9.5, 0.31, None)]
+    runner.jobs = late
+    runner.finish()
+    assert window.lots.rowCount() == 0
+    assert "Лотов сейчас нет" in text(window)
+
+
+def test_lots_need_a_token_and_explain_errors(setup):
+    window, _, services, runner, _ = setup
+    services.lots = ApiError("LIS-SKINS: нет связи")
+    view_button(window, "Лоты").click()
+    runner.finish()
+    assert "LIS-SKINS: нет связи" in text(window)
+    services.token = ""
+    window.show_skin(OTHER)
+    runner.finish()
+    assert "нужен токен" in text(window)
+
+
+def test_hidden_deals_and_types(setup):
+    window, _, services, runner, _ = setup
+    found = []
+    window.deals_found.connect(found.extend)
+    window.price_from.setValue(0)
+    window.price_to.setValue(1000)
+    knife = "★ Karambit | Night (Field-Tested)"
+    services.found = [Deal(OTHER, 80, 100, 0.2), Deal(knife, 90, 100, 0.1)]
+    window._load_deals()
+    runner.finish()
+    names = lambda: [window.deals.item(i).text().split("\n")[0] for i in range(window.deals.count())]
+    window.deals_kind.setCurrentText("Ножи")
+    assert names() == [knife]
+    window.deals_kind.setCurrentIndex(0)
+    window.deals.setCurrentRow(names().index(OTHER))
+    window._hide_deal.click()
+    assert names() == [knife]
+    found.clear()
+    services.found = [Deal(OTHER, 40, 100, 0.6)]
+    window._load_deals()
+    runner.finish()
+    assert found == []  # no messages about hidden skins either
+    window._unhide.click()
+    assert names() == [OTHER]
+
+
+def test_profit_from_the_purchase_price(setup):
+    window, store, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    services.owned = [Owned(Item("Case", 2, ""), None, 5), Owned(Item("Pin", 1, ""), None, 1)]
+    window.profile.setText("gabe")
+    window.profile.returnPressed.emit()
+    runner.finish()
+    window.save_cost("Case", 4)
+    assert window.owned.item(0).text() == (
+        "Case ×2\n$10.00: Skinport $5.00, куплено по $4.00, +$2.00 (+25%)")
+    assert "С учётом цен покупки: +$2.00" in text(window)
+    window.save_cost("Case", 0)
+    assert store.costs() == {}
+    assert "куплено" not in window.owned.item(0).text()
+
+
+def test_new_version_is_offered(setup):
+    window, _, services, runner, _ = setup
+    assert "Вышла новая версия" not in text(window)
+    window._update_day = None  # the next day
+    services.update = 20
+    window._look_for_update()
+    window._look_for_update()
+    assert len(runner.jobs) == 1
+    runner.finish()
+    assert "Вышла новая версия" in text(window)
+
+
+def test_telegram_settings(setup):
+    window, _, services, runner, _ = setup
+    window.apply_telegram(True, "")
+    assert runner.jobs == [] and "введите токен" in window.statusBar().currentMessage()
+    window.apply_telegram(True, "1:a")
+    runner.finish()
+    window.apply_telegram(True, "")  # already connected
+    assert services.telegram.calls == ["1:a"] and runner.jobs == []
+    window.apply_telegram(False, "")
+    assert services.telegram.calls == ["1:a", "off"]

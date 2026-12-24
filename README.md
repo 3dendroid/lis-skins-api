@@ -32,6 +32,10 @@ Closing the window leaves the app in the tray; quit from the tray menu.
 - **"Находки":** every weapon, knife and glove within your budget whose cheapest LIS-SKINS listing is at least 5% below recent Skinport sales. Skins with fewer than 10 sales a month are skipped. New ones from 10% are announced.
 - **Price drops:** a watched skin that became 5% cheaper within a week is announced once. This needs about a week of recorded prices.
 - **"Инвентарь":** paste a link to your Steam profile to see its items and their total value. An item is valued at its usual Skinport sale, or at the lowest LIS-SKINS price if it rarely sells. Selling fees are not subtracted. The inventory must be public, and Steam may hide trade-locked items and storage units. For Doppler, Steam does not name the phase, so the cheapest one is assumed.
+  Enter what you paid for an item ("Указать цену покупки") to see the profit or loss.
+- **"Лоты"** on the skin card lists the 200 cheapest listings with float and trade lock. Click a column title to sort.
+- **Telegram:** create a bot with @BotFather, put its token into the settings and save, send the bot any message, then save the settings again. The bot repeats every notification while the app is running. Its token is stored in `.env` next to the LIS-SKINS one.
+- **New versions:** every build of `main` is published as a GitHub release, and the app offers to download it.
 - **Settings:** turn these messages on or off, and start the app with Windows (hidden in the tray).
 - **Your data:** `.env` next to the app holds your token in plain text. Do not share the folder.
 
