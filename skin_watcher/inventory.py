@@ -16,8 +16,9 @@ PAGE_SIZE = 2000
 FIRST_ACCOUNT = 76561197960265728
 FRESH_SECONDS = 6 * 60 * 60
 RETRY_SECONDS = 10 * 60
-QUIET_SECONDS = 30 * 60
-LIMITED = "Steam временно ограничил запросы, программа повторит сама после {:%H:%M}"
+QUIET_SECONDS = 30 * 60  # doubles with every refusal, as asking again prolongs the limit
+MAX_QUIET_SECONDS = 12 * 60 * 60
+LIMITED = "Steam временно ограничил запросы, программа повторит сама после {:%H:%M %d.%m}"
 
 
 def steam_id(link: str) -> str:
@@ -103,13 +104,16 @@ class Inventory:
                 try:
                     items = download(steam_id(link))
                 except RateLimited:
-                    quiet_until = now + QUIET_SECONDS
+                    refusals = int(self._store.get("steam_refusals", "0"))
+                    self._store.set("steam_refusals", str(refusals + 1))
+                    quiet_until = now + min(QUIET_SECONDS * 2 ** refusals, MAX_QUIET_SECONDS)
                     self._store.set("steam_quiet_until", str(quiet_until))
                     self._problem = LIMITED.format(datetime.fromtimestamp(quiet_until))
                 except ApiError as error:
                     self._retry_at, self._problem = now + RETRY_SECONDS, str(error)
                 else:
                     self._problem = ""
+                    self._store.set("steam_refusals", "0")
                     saved = {"link": link, "time": now, "items": [astuple(i) for i in items]}
                     self._store.set("steam_items", json.dumps(saved))
             if saved is None:

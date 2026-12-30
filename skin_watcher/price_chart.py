@@ -29,7 +29,7 @@ def nice_step(span: float, lines: int = 4) -> float:
 def without_odd_sales(sales: list[Sale]) -> list[Sale]:
     """Drops one or two sales a day at a price far from the days around, like $0.03 for a knife."""
     def odd(i: int) -> bool:
-        if sales[i].count > 2 or not 3 <= i < len(sales) - 3:
+        if sales[i].count > 2 or len(sales) < 7:
             return False
         usual = median(s.price for s in sales[max(0, i - 7):i + 8])
         return not usual / ODD <= sales[i].price <= usual * ODD

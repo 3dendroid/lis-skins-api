@@ -125,3 +125,20 @@ def test_refusal_without_known_items(steam, store):
     inventory.items(ID)
     with pytest.raises(ApiError, match="повторит сама после"):
         inventory.items("76561198000000002")
+
+
+def test_waits_longer_after_every_refusal(steam, store):
+    now = [1_800_000_000.0]
+    inventory = Inventory(store, lambda: now[0])
+    waits = []
+    for _ in range(7):
+        steam.replies = [Response(status=429)]
+        with pytest.raises(ApiError):
+            inventory.items(ID)
+        waits.append((float(store.get("steam_quiet_until", "0")) - now[0]) / 3600)
+        now[0] += waits[-1] * 3600
+    assert waits == [0.5, 1, 2, 4, 8, 12, 12]
+    steam.replies = [Response(CASE), Response(status=429)]
+    inventory.items(ID)
+    inventory.items(ID, force=True)
+    assert float(store.get("steam_quiet_until", "0")) - now[0] == 1800

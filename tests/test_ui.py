@@ -700,9 +700,10 @@ def test_lonely_odd_sales_are_left_out_of_the_chart(app):
     sales = [Sale(today - timedelta(days=i), 1200, 5) for i in range(20, -1, -1)]
     sales[10] = replace(sales[10], price=0.03, count=1)
     sales[12] = replace(sales[12], price=600, count=30)
+    sales[20] = replace(sales[20], price=170, count=1)  # the latest day as well
     chart = PriceChart()
     chart.show_prices(sales, [], None, today)
-    assert chart.sales == sales[:10] + sales[11:]
+    assert chart.sales == sales[:10] + sales[11:20]
 
 
 def test_settings_dialog(app):
