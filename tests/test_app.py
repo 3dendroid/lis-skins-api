@@ -170,7 +170,7 @@ def test_autostart(monkeypatch):
 
 def test_inventory_gets_both_prices(services):
     case, pin = Item("Case", 2, ""), Item("Pin", 1, "")
-    services._inventory.items = lambda link: [case, pin]
+    services._inventory.items = lambda link, force: ([case, pin], "old")
     services._prices = FakePrices({"Case": Quote(1.2, 5)})
     services._skinport.price = {"Case": 1}.get
-    assert services.inventory("x") == [Owned(case, 1.2, 1), Owned(pin, None, None)]
+    assert services.inventory("x", False) == ([Owned(case, 1.2, 1), Owned(pin, None, None)], "old")

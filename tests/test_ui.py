@@ -43,7 +43,7 @@ class FakeServices:
         self.steam_error = self.quote_error = None
         self.quotes = {OTHER: Quote(980.2, 130)}
         self.sold, self.found, self.owned = {}, [], []
-        self.lots, self.update = [], None
+        self.lots, self.update, self.owned_note = [], None, ""
         self.telegram = FakeTelegram()
 
     def listings(self, name):
@@ -54,10 +54,10 @@ class FakeServices:
     def newer_version(self):
         return self.update
 
-    def inventory(self, link):
+    def inventory(self, link, force):
         if isinstance(self.owned, Exception):
             raise self.owned
-        return self.owned
+        return self.owned, self.owned_note
 
     def sold_price(self, name):
         return self.sold.get(name)
@@ -873,3 +873,14 @@ def test_telegram_settings(setup):
     assert services.telegram.calls == ["1:a"] and runner.jobs == []
     window.apply_telegram(False, "")
     assert services.telegram.calls == ["1:a", "off"]
+
+
+def test_old_items_are_shown_with_the_reason(setup):
+    window, store, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    store.set("steam_profile", "gabe")
+    services.owned, services.owned_note = [Owned(Item("Case", 1, ""), 1, 1)], "Steam ограничил"
+    window._load_inventory()
+    runner.finish()
+    assert window.owned.count() == 1
+    assert "Steam ограничил" in text(window)

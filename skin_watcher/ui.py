@@ -349,6 +349,7 @@ class MainWindow(QMainWindow):
         self._sold: float | None = None  # on Skinport
         self._deals: list[Deal] = []
         self._owned: list[Owned] = []
+        self._owned_problem = ""  # why the items are not fresh
         self._update_day: date | None = None
         self._images = ImageLoader(self)
         self._base = self._interval = self._base_interval()
@@ -785,9 +786,9 @@ class MainWindow(QMainWindow):
             self.owned.clear()
         if link:
             self._worth_note.setText("Загружаю инвентарь…")
-        self._load_inventory()
+        self._load_inventory(force=True)
 
-    def _load_inventory(self) -> None:
+    def _load_inventory(self, force: bool = False) -> None:
         link = self._store.get("steam_profile", "")
         if not link:
             return
@@ -795,8 +796,12 @@ class MainWindow(QMainWindow):
         def of_this_profile(action):
             return lambda value: (link == self._store.get("steam_profile", "")) and action(value)
 
-        self._run(lambda: self._services.inventory(link), of_this_profile(self._show_inventory),
-                  of_this_profile(lambda error: self._worth_note.setText(str(error))))
+        def loaded(answer):
+            self._owned, self._owned_problem = answer
+            self._show_inventory()
+
+        self._run(lambda: self._services.inventory(link, force),
+                  of_this_profile(loaded), of_this_profile(lambda error: self._worth_note.setText(str(error))))
 
     def _ask_cost(self) -> None:
         name = self.owned.selectedItems()[0].data(Qt.ItemDataRole.UserRole)
@@ -814,10 +819,10 @@ class MainWindow(QMainWindow):
 
     def save_cost(self, name: str, price: float) -> None:
         self._store.set_cost(name, price)
-        self._show_inventory(self._owned)
+        self._show_inventory()
 
-    def _show_inventory(self, owned: list[Owned]) -> None:
-        self._owned, costs = owned, self._store.costs()
+    def _show_inventory(self) -> None:
+        owned, costs = self._owned, self._store.costs()
         total = sum(o.value or 0 for o in owned)
         today = date.today()
         self._store.record_worth(today, total)
@@ -836,6 +841,8 @@ class MainWindow(QMainWindow):
         if bought:
             profit = sum(o.value - costs[o.item.name] * o.item.count for o in bought)
             note += f". С учётом цен покупки: {format_change(profit)}"
+        if self._owned_problem:
+            note += f"\n{self._owned_problem}"
         self._worth_note.setText(note)
 
         scrolled = self.owned.verticalScrollBar().value()

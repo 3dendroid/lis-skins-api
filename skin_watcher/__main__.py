@@ -49,7 +49,7 @@ class Services:
         self._skinport = Skinport()
         self._prices = PriceList()
         self._steam = Steam(store)
-        self._inventory = Inventory()
+        self._inventory = Inventory(store)
         self.telegram = Telegram(self._env)
         values = dotenv_values(self._env) if self._env.exists() else {}
         self.token = values.get(TOKEN_KEY) or ""
@@ -95,11 +95,11 @@ class Services:
     def sold_price(self, name: str) -> float | None:
         return self._skinport.price(name)
 
-    def inventory(self, link: str) -> list[Owned]:
-        items = self._inventory.items(link)
+    def inventory(self, link: str, force: bool) -> tuple[list[Owned], str]:
+        items, note = self._inventory.items(link, force)
         quotes = self._prices.quotes()
         return [Owned(item, quotes[item.name].price if item.name in quotes else None,
-                      self._skinport.price(item.name)) for item in items]
+                      self._skinport.price(item.name)) for item in items], note
 
     def listings(self, name: str) -> list[Listing]:
         return LisSkins(self.token).search(name, None)

@@ -4,6 +4,7 @@ from skin_watcher import api
 from skin_watcher.api import ApiError
 from skin_watcher.inventory import Inventory, steam_id
 from skin_watcher.models import Item
+from skin_watcher.storage import Store
 
 ID = "76561198000000001"
 
@@ -66,40 +67,61 @@ def test_wrong_links(steam):
             steam_id(link)
 
 
-def test_items_are_counted_across_pages_without_medals(steam):
+@pytest.fixture
+def store(tmp_path):
+    return Store(tmp_path / "test.db")
+
+
+CASE = {"assets": [asset("1")], "descriptions": [kind("1", "Case")]}
+
+
+def test_items_are_counted_across_pages_without_medals(steam, store):
     steam.replies = [
         Response({"assets": [asset("1"), asset("1"), asset("2")], "more_items": 1,
                   "last_assetid": "77", "descriptions": [kind("1", "Case"), kind("2", "Medal", 0)]}),
         Response({"assets": [asset("3", "2")], "descriptions": [kind("3", "Case")]})]
-    assert Inventory().items(ID) == [Item("Case", 4, "pic3")]
+    assert Inventory(store).items(ID) == ([Item("Case", 4, "pic3")], "")
     assert steam.calls[1][1]["start_assetid"] == "77"
 
 
-def test_empty_inventory(steam):
+def test_empty_inventory(steam, store):
     steam.replies = [Response({"total_inventory_count": 0, "success": 1})]
-    assert Inventory().items(ID) == []
+    assert Inventory(store).items(ID) == ([], "")
 
 
-def test_closed_inventory_and_strange_answer(steam):
-    steam.replies = [Response(status=403), Response(None)]
-    with pytest.raises(ApiError, match="закрыт"):
-        Inventory().items(ID)
-    with pytest.raises(ApiError, match="непонятный"):
-        Inventory().items(ID)
-
-
-def test_steam_is_not_asked_often(steam):
-    now = [1000.0]
-    inventory = Inventory(clock=lambda: now[0])
-    steam.replies = [Response(status=429)]
-    for _ in range(3):
-        with pytest.raises(ApiError):
+def test_closed_inventory_is_tried_again_on_a_click(steam, store):
+    inventory = Inventory(store)
+    steam.replies = [Response(status=403), Response(None), Response(CASE)]
+    for _ in range(2):  # only the first one asks Steam
+        with pytest.raises(ApiError, match="закрыт"):
             inventory.items(ID)
-    now[0] += 601
-    steam.replies = [Response({"assets": [asset("1")], "descriptions": [kind("1", "Case")]})]
-    for _ in range(3):
-        assert len(inventory.items(ID)) == 1
-    now[0] += 1801
+    with pytest.raises(ApiError, match="непонятный"):
+        inventory.items(ID, force=True)
+    assert len(inventory.items(ID, force=True)[0]) == 1
+
+
+def test_items_survive_a_restart_and_a_refusal(steam, store):
+    now = [1_800_000_000.0]
+    clock = lambda: now[0]
+    steam.replies = [Response(CASE)]
+    Inventory(store, clock).items(ID)
+    assert Inventory(store, clock).items(ID) == ([Item("Case", 1, "pic1")], "")
+    assert len(steam.calls) == 1
+    now[0] += 6 * 3600
     steam.replies = [Response(status=429)]
-    assert len(inventory.items(ID)) == 1  # the last known items
-    assert len(steam.calls) == 3
+    for force in (False, True, False):  # even clicks and restarts wait after a refusal
+        items, note = Inventory(store, clock).items(ID, force)
+        assert len(items) == 1
+        assert "ограничил" in note and "Показаны предметы от" in note
+    assert len(steam.calls) == 2
+    now[0] += 1801
+    steam.replies = [Response(CASE)]
+    assert Inventory(store, clock).items(ID)[1] == ""
+
+
+def test_refusal_without_known_items(steam, store):
+    steam.replies = [Response(CASE), Response(status=429)]
+    inventory = Inventory(store)
+    inventory.items(ID)
+    with pytest.raises(ApiError, match="повторит сама после"):
+        inventory.items("76561198000000002")
