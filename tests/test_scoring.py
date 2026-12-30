@@ -1,7 +1,7 @@
 import pytest
 from datetime import date, timedelta
 
-from skin_watcher.models import Deal, Listing, Reference, Sale, Watch, Quote
+from skin_watcher.models import Deal, Listing, Reference, Sale, Watch, Quote, Sold
 from skin_watcher.scoring import find_deals, find_offers, reference_price, steam_price
 
 W = Watch(1, "AK", max_price=100)
@@ -111,6 +111,8 @@ def test_float_watch_ignores_steam():
 
 def test_deals_are_the_skins_cheapest_against_their_usual_price():
     quotes = {"A": Quote(80, 3), "B": Quote(70, 1), "Same": Quote(97, 1), "Unknown": Quote(1, 1)}
-    market = {"A": 100, "B": 100, "Same": 100}
-    assert find_deals(quotes, market.get) == [
-        Deal("B", 70, 100, pytest.approx(0.3)), Deal("A", 80, 100, pytest.approx(0.2))]
+    sold = {"A": Sold(100, 100, 100, 125), "B": Sold(110, 100, 100, 100),
+            "Same": Sold(100, 100, 100, 100)}
+    assert find_deals(quotes, sold.get) == [
+        Deal("B", 70, 100, pytest.approx(0.3), pytest.approx(0.1)),
+        Deal("A", 80, 100, pytest.approx(0.2), pytest.approx(-0.2))]

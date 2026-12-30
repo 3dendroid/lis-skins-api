@@ -706,8 +706,9 @@ def test_lonely_odd_sales_are_left_out_of_the_chart(app):
 
 
 def test_settings_dialog(app):
-    dialog = SettingsDialog(5, True, False, 0, False)
+    dialog = SettingsDialog(5, True, False, 0, 15, 0, False)
     assert dialog.drop.text() == "не сообщать"
+    assert (dialog.rise.text(), dialog.fee.text()) == ("15%", "не учитывать")
     assert not dialog.deals.isChecked()
     assert not dialog.bot.isEnabled()
     dialog.telegram.setChecked(True)
@@ -884,3 +885,89 @@ def test_old_items_are_shown_with_the_reason(setup):
     runner.finish()
     assert window.owned.count() == 1
     assert "Steam ограничил" in text(window)
+
+
+def test_dialog_tells_how_low_the_price_has_been(app):
+    lows = [(date(2026, 12, 24), 24.4), (date(2026, 12, 26), 23.9), (date(2026, 12, 30), 26.3)]
+    dialog = WatchDialog(Watch(None, NAME, 25, None, 0.01), Quote(26.3, 5), 25.5, lows)
+    assert any(x.text() == "Самая низкая цена с 24.12.2026: $23.90 (26.12)"
+               for x in dialog.findChildren(QLabel))
+    assert not dialog.warning.isVisibleTo(dialog)
+    dialog.max_price.setValue(20)
+    assert "скин не стоил" in dialog.warning.text() and dialog.warning.isVisibleTo(dialog)
+    dialog.max_price.setValue(25)
+    dialog.discount.setValue(10)  # 22.95 is also below everything seen
+    assert dialog.warning.isVisibleTo(dialog)
+    dialog.max_price.setValue(5)
+    assert "лотов не найдётся" in dialog.warning.text()
+
+
+def test_falling_deals_are_marked(setup):
+    window, _, services, runner, _ = setup
+    services.found = [Deal(OTHER, 80, 100, 0.2, -0.18), Deal(NAME, 85, 100, 0.15, -0.05)]
+    window._load_deals()
+    runner.finish()
+    rows = {window.deals.item(i).text() for i in range(2)}
+    assert sum("Дешевеет: за 3 месяца −18%" in x for x in rows) == 1
+    assert sum("Дешевеет" in x for x in rows) == 1
+
+
+def load_inventory(window, services, runner, owned):
+    services.owned = owned
+    window._load_inventory()
+    runner.finish()
+
+
+def test_message_when_an_item_got_expensive(setup):
+    window, store, services, runner, _ = setup
+    found = []
+    window.risen.connect(lambda items: found.append([o.item.name for o in items]))
+    store.set("steam_profile", "gabe")
+    def case(sold):
+        return Owned(Item("Case", 2, ""), None, sold, 10)
+    cheap = Owned(Item("Cheap", 1, ""), None, 0.5, 0.1)
+    load_inventory(window, services, runner, [case(11), cheap])
+    assert found == []
+    for price in (12, 12.1, 13):  # a small further rise is not news
+        load_inventory(window, services, runner, [case(price), cheap])
+    assert found == [["Case"], ["Case"]]
+    store.set("rise_percent", "0")
+    load_inventory(window, services, runner, [case(30)])
+    assert len(found) == 2
+
+
+def test_fee_is_subtracted(setup):
+    window, store, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    store.set("steam_profile", "gabe")
+    store.set("sale_fee", "10")
+    store.set_cost("Case", 4)
+    load_inventory(window, services, runner, [Owned(Item("Case", 2, ""), None, 5)])
+    assert "≈ $10.00" in text(window)
+    assert "На руки после комиссии 10%: $9.00" in text(window)
+    assert "С учётом цен покупки: +$1.00" in text(window)
+    assert "+$1.00 (+12%)" in window.owned.item(0).text()
+
+
+def test_worth_by_day(setup):
+    window, store, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    store.set("steam_profile", "gabe")
+    store.record_worth(date.today() - timedelta(days=1), 90)
+    load_inventory(window, services, runner, [Owned(Item("Case", 1, ""), None, 100)])
+    view_button(window, "Стоимость по дням").click()
+    assert window._owned_views.currentWidget() is window.worth_chart
+    assert window.worth_chart.lows == [(date.today() - timedelta(days=1), 90), (date.today(), 100)]
+    assert window.worth_chart.tooltip(date.today())[1] == "стоимость инвентаря $100.00"
+    window.profile.setText("other")
+    window.profile.returnPressed.emit()
+    assert window.worth_chart.lows == []
+
+
+def test_chart_of_an_empty_inventory(app):
+    chart = PriceChart("стоимость")
+    chart.resize(400, 200)
+    chart.show_prices([], [(date.today(), 0)], None, date.today())
+    low, high, _ = chart._range()
+    assert high > low
+    chart.grab()

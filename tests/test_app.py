@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from skin_watcher import __main__ as main
 from skin_watcher.api import ApiError
-from skin_watcher.models import Deal, Drop, Item, Owned, Listing, Offer, Quote, Reference, Watch
+from skin_watcher.models import Deal, Drop, Item, Owned, Listing, Offer, Quote, Reference, Sold, Watch
 
 NAME = "AK-47 | Redline (Field-Tested)"
 
@@ -138,12 +138,12 @@ def test_check_works_without_the_price_list(services):
 
 def test_deals_skip_stickers_and_need_skinport(services):
     services._prices = FakePrices({NAME: Quote(20, 3), "Sticker | X": Quote(1, 1)})
-    services._skinport.low_price = lambda name: 25
+    services._skinport.sold = lambda name: Sold(25, 25, 25, 25)
     assert [d.name for d in services.deals()] == [NAME]
 
     def broken(name):
         raise ApiError("Skinport: нет связи")
-    services._skinport.low_price = broken
+    services._skinport.sold = broken
     with pytest.raises(ApiError):
         services.deals()
 
@@ -172,5 +172,12 @@ def test_inventory_gets_both_prices(services):
     case, pin = Item("Case", 2, ""), Item("Pin", 1, "")
     services._inventory.items = lambda link, force: ([case, pin], "old")
     services._prices = FakePrices({"Case": Quote(1.2, 5)})
-    services._skinport.price = {"Case": 1}.get
-    assert services.inventory("x", False) == ([Owned(case, 1.2, 1), Owned(pin, None, None)], "old")
+    services._skinport.sold = {"Case": Sold(1, 0.7, 0.8, 0.7)}.get
+    assert services.inventory("x", False) == ([Owned(case, 1.2, 1, 0.8), Owned(pin, None, None)], "old")
+
+
+def test_message_about_items_worth_selling():
+    case, pin = Owned(Item("Case", 2, ""), 1.2, 1.5, 1), Owned(Item("Pin", 1, ""), 5, 6, 5)
+    assert main.rises_message([case]) == (
+        "Case", "Можно продавать: $1.50, на 50% дороже обычной цены месяца")
+    assert main.rises_message([case, pin])[1].endswith("Всего подорожало предметов: 2")
