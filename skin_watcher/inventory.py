@@ -38,38 +38,59 @@ def steam_id(link: str) -> str:
     return found[1]
 
 
+def browser_url(link: str) -> str:
+    return f"{ITEMS.format(steam_id(link))}?l=english&count={PAGE_SIZE}"
+
+
 def download(account: str) -> list[Item]:
-    """Items that can be sold; medals and coins are left out."""
-    counts: dict[tuple, int] = {}
-    kinds: dict[tuple, dict] = {}
-    params = {"l": "english", "count": PAGE_SIZE}
+    pages, params = [], {"l": "english", "count": PAGE_SIZE}
     while True:
         try:
-            body = fetch("Steam", ITEMS.format(account), headers={}, params=params).json()
+            page = fetch("Steam", ITEMS.format(account), headers={}, params=params).json()
+            pages.append(page)
+            if not page.get("more_items"):
+                break
+            params = {**params, "start_assetid": page["last_assetid"]}
         except Forbidden:
             raise ApiError("Инвентарь закрыт. Откройте его для всех в настройках "
                            "приватности Steam") from None
-        except ValueError:
+        except (AttributeError, KeyError, ValueError):
             raise ApiError("Steam: непонятный ответ") from None
-        try:
-            for asset in body.get("assets", []):
+    return parse(pages)
+
+
+def parse_copied(text: str) -> list[Item]:
+    """The page of `browser_url`, copied as text; browsers may add words of their own."""
+    try:
+        page = json.loads(text[text.index("{"):text.rindex("}") + 1], strict=False)
+        if "assets" not in page:
+            raise ValueError
+    except ValueError:
+        raise ApiError("Скопирован не инвентарь. На открывшейся странице нажмите "
+                       "Ctrl+A, затем Ctrl+C") from None
+    return parse([page])
+
+
+def parse(pages: list[dict]) -> list[Item]:
+    """Items that can be sold; medals and coins are left out."""
+    counts: dict[tuple, int] = {}
+    kinds: dict[tuple, dict] = {}
+    items: dict[str, Item] = {}
+    try:
+        for page in pages:
+            for asset in page.get("assets", []):
                 key = asset["classid"], asset["instanceid"]
                 counts[key] = counts.get(key, 0) + int(asset["amount"])
-            for kind in body.get("descriptions", []):
+            for kind in page.get("descriptions", []):
                 kinds[kind["classid"], kind["instanceid"]] = kind
-            if not body.get("more_items"):
-                break
-            params = {**params, "start_assetid": body["last_assetid"]}
-        except (AttributeError, KeyError, TypeError, ValueError):
-            raise ApiError("Steam: непонятный ответ") from None
-
-    items: dict[str, Item] = {}
-    for key, count in counts.items():
-        kind = kinds.get(key)
-        if kind and kind.get("marketable"):
-            name = kind["market_hash_name"]
-            known = items[name].count if name in items else 0
-            items[name] = Item(name, known + count, kind.get("icon_url", ""))
+        for key, count in counts.items():
+            kind = kinds.get(key)
+            if kind and kind.get("marketable"):
+                name = kind["market_hash_name"]
+                known = items[name].count if name in items else 0
+                items[name] = Item(name, known + count, kind.get("icon_url", ""))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ApiError("Steam: непонятный ответ") from None
     return list(items.values())
 
 
@@ -97,10 +118,10 @@ class Inventory:
             if saved.get("link") != link:
                 saved = None
             quiet_until = float(self._store.get("steam_quiet_until", "0"))
-            if now < quiet_until:
+            due = force or saved is None or now - saved["time"] >= FRESH_SECONDS
+            if due and now < quiet_until:
                 self._problem = LIMITED.format(datetime.fromtimestamp(quiet_until))
-            elif force or (now >= self._retry_at
-                           and (saved is None or now - saved["time"] >= FRESH_SECONDS)):
+            elif due and (force or now >= self._retry_at):
                 try:
                     items = download(steam_id(link))
                 except RateLimited:
@@ -114,11 +135,22 @@ class Inventory:
                 else:
                     self._problem = ""
                     self._store.set("steam_refusals", "0")
-                    saved = {"link": link, "time": now, "items": [astuple(i) for i in items]}
-                    self._store.set("steam_items", json.dumps(saved))
+                    saved = self._save(link, now, items)
             if saved is None:
                 raise ApiError(self._problem)
             note = self._problem and (
                 f"{self._problem}. Показаны предметы от "
                 f"{datetime.fromtimestamp(saved['time']):%d.%m %H:%M}")
             return [Item(*item) for item in saved["items"]], note
+
+    def paste(self, link: str, text: str) -> None:
+        """Takes the items the user copied from the browser."""
+        items = parse_copied(text)
+        with self._lock:
+            self._save(link, self._clock(), items)
+            self._problem = ""
+
+    def _save(self, link: str, now: float, items: list[Item]) -> dict:
+        saved = {"link": link, "time": now, "items": [astuple(i) for i in items]}
+        self._store.set("steam_items", json.dumps(saved))
+        return saved

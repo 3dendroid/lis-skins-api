@@ -1,8 +1,10 @@
+import json
+
 import pytest
 
 from skin_watcher import api
 from skin_watcher.api import ApiError
-from skin_watcher.inventory import Inventory, steam_id
+from skin_watcher.inventory import Inventory, browser_url, steam_id
 from skin_watcher.models import Item
 from skin_watcher.storage import Store
 
@@ -142,3 +144,29 @@ def test_waits_longer_after_every_refusal(steam, store):
     inventory.items(ID)
     inventory.items(ID, force=True)
     assert float(store.get("steam_quiet_until", "0")) - now[0] == 1800
+
+
+def test_items_copied_from_the_browser(steam, store):
+    steam.replies = [Response(status=429)]
+    inventory = Inventory(store)
+    with pytest.raises(ApiError):
+        inventory.items(ID)
+    inventory.paste(ID, "Автоформатировать\n" + json.dumps(CASE) + "\n")
+    for known in (inventory, Inventory(store)):
+        assert known.items(ID) == ([Item("Case", 1, "pic1")], "")
+    assert "ограничил" in inventory.items(ID, force=True)[1]
+    assert len(steam.calls) == 1
+
+
+@pytest.mark.parametrize("text", ["", "null", "hello", "{}", '{"success": 1}', "{broken}"])
+def test_wrong_copied_text_does_not_replace_the_items(steam, store, text):
+    inventory = Inventory(store)
+    inventory.paste(ID, json.dumps(CASE))
+    with pytest.raises(ApiError, match="не инвентарь"):
+        inventory.paste(ID, text)
+    assert len(inventory.items(ID)[0]) == 1
+
+
+def test_page_for_the_browser(steam):
+    assert browser_url(ID) == (
+        f"https://steamcommunity.com/inventory/{ID}/730/2?l=english&count=2000")

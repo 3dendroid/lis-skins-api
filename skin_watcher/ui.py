@@ -8,13 +8,14 @@ from PySide6.QtCore import QObject, QSize, QStringListModel, Qt, QTimer, QUrl, S
 from PySide6.QtGui import QColor, QDesktopServices, QPalette, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QScrollArea,
-    QSpinBox, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QCompleter, QDialog,
+    QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPushButton, QScrollArea, QSpinBox, QStackedWidget, QTabWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import autostart
-from .api import AuthError, market_url
+from .api import ApiError, AuthError, market_url
 from .checker import CheckResult, WatchResult, next_interval
 from .images import icon_url, image_url
 from .kinds import KINDS, kind_of
@@ -343,6 +344,38 @@ class SettingsDialog(QDialog):
         form.addRow(buttons)
 
 
+class BrowserDialog(QDialog):
+    """Steam answers a browser even when it refuses the app."""
+
+    def __init__(self, open_page, paste, parent=None):
+        super().__init__(parent)
+        self._paste = paste
+        self.setWindowTitle("Инвентарь через браузер")
+        self.setMinimumWidth(480)
+        self.open = QPushButton("Открыть страницу Steam")
+        self.open.clicked.connect(open_page)
+        self.insert = QPushButton("Вставить", objectName="primary")
+        self.insert.clicked.connect(self._insert)
+        self.problem = label("", "warning")
+        self.problem.setWordWrap(True)
+        layout = QVBoxLayout(self)
+        layout.addWidget(label("1. Откройте страницу. Там будет много непонятного текста, "
+                               "так и должно быть."))
+        layout.addWidget(self.open, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(label("2. На этой странице нажмите Ctrl+A, затем Ctrl+C."))
+        layout.addWidget(label("3. Вернитесь сюда и нажмите «Вставить»."))
+        layout.addWidget(self.insert, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.problem)
+
+    def _insert(self) -> None:
+        try:
+            self._paste(QApplication.clipboard().text())
+        except ApiError as error:
+            self.problem.setText(str(error))
+        else:
+            self.accept()
+
+
 class MainWindow(QMainWindow):
     notify = Signal(list)  # new offers of one check
     deals_found = Signal(list)
@@ -529,8 +562,11 @@ class MainWindow(QMainWindow):
         show = QPushButton("Показать")
         show.clicked.connect(self._profile_entered)
         row = QHBoxLayout()
+        browser = QPushButton("Через браузер")
+        browser.clicked.connect(self._open_browser_dialog)
         row.addWidget(self.profile, 1)
         row.addWidget(show)
+        row.addWidget(browser)
         self._worth = label("", "price")
         self._worth_note = label("Инвентарь должен быть открыт для всех в настройках "
                                  "приватности Steam", "muted")
@@ -813,6 +849,30 @@ class MainWindow(QMainWindow):
     # Inventory
 
     def _profile_entered(self) -> None:
+        link = self._use_profile()
+        if link:
+            self._worth_note.setText("Загружаю инвентарь…")
+        self._load_inventory(force=True)
+
+    def _open_browser_dialog(self) -> None:
+        link = self._use_profile()
+        if not link:
+            self._worth_note.setText("Сначала вставьте ссылку на свой профиль Steam")
+            return
+        dialog = BrowserDialog(self.open_inventory_page, self.paste_inventory, self)
+        dialog.exec()
+
+    def open_inventory_page(self) -> None:
+        link = self._store.get("steam_profile", "")
+        self._run(lambda: self._services.inventory_url(link),
+                  lambda url: QDesktopServices.openUrl(QUrl(url)),
+                  lambda error: self._worth_note.setText(str(error)))
+
+    def paste_inventory(self, text: str) -> None:
+        self._services.paste_inventory(self._store.get("steam_profile", ""), text)
+        self._load_inventory()
+
+    def _use_profile(self) -> str:
         link = self.profile.text().strip()
         if link != self._store.get("steam_profile", ""):
             self._store.set("steam_profile", link)
@@ -821,9 +881,7 @@ class MainWindow(QMainWindow):
             self.worth_chart.show_prices([], [], None, date.today())
             self._worth.hide()
             self.owned.clear()
-        if link:
-            self._worth_note.setText("Загружаю инвентарь…")
-        self._load_inventory(force=True)
+        return link
 
     def _load_inventory(self, force: bool = False) -> None:
         link = self._store.get("steam_profile", "")

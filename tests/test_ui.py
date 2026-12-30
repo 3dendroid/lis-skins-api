@@ -13,7 +13,7 @@ from skin_watcher.checker import CheckResult, WatchResult
 from skin_watcher.models import Deal, Drop, Item, Listing, Offer, Owned, Quote, Reference, Sale, Watch
 from skin_watcher.price_chart import PriceChart
 from skin_watcher.storage import Store
-from skin_watcher.ui import MainWindow, SettingsDialog, WatchDialog, run_in_background
+from skin_watcher.ui import BrowserDialog, MainWindow, SettingsDialog, WatchDialog, run_in_background
 
 NAME = "AK-47 | Redline (Field-Tested)"
 OTHER = "AK-47 | Fire Serpent (Minimal Wear)"
@@ -58,6 +58,14 @@ class FakeServices:
         if isinstance(self.owned, Exception):
             raise self.owned
         return self.owned, self.owned_note
+
+    def inventory_url(self, link):
+        return f"https://steam/{link}"
+
+    def paste_inventory(self, link, text):
+        if text != "good":
+            raise ApiError("не инвентарь")
+        self.owned = [Owned(Item("Case", 1, ""), 1, 1)]
 
     def sold_price(self, name):
         return self.sold.get(name)
@@ -972,3 +980,21 @@ def test_chart_of_an_empty_inventory(app):
     low, high, _ = chart._range()
     assert high > low
     chart.grab()
+
+
+def test_inventory_through_the_browser(setup, monkeypatch):
+    window, store, _, runner, _ = setup
+    opened = []
+    monkeypatch.setattr(ui.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+    store.set("steam_profile", "gabe")
+    dialog = BrowserDialog(window.open_inventory_page, window.paste_inventory, window)
+    dialog.open.click()
+    runner.finish()
+    assert opened == ["https://steam/gabe"]
+    QApplication.clipboard().setText("bad")
+    dialog.insert.click()
+    assert dialog.problem.text() == "не инвентарь" and not dialog.result()
+    QApplication.clipboard().setText("good")
+    dialog.insert.click()
+    runner.finish()
+    assert dialog.result() and window.owned.count() == 1

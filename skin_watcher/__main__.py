@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 from skin_watcher import autostart
 from skin_watcher.api import ApiError, LisSkins, PriceList, Skinport, market_url
 from skin_watcher.checker import Checker, CheckResult
-from skin_watcher.inventory import Inventory
+from skin_watcher.inventory import Inventory, browser_url
 from skin_watcher.models import Deal, Drop, Listing, Offer, Owned, Quote, Sale
 from skin_watcher.scoring import find_deals
 from skin_watcher.steam import Steam
@@ -94,6 +94,12 @@ class Services:
 
     def sold_price(self, name: str) -> float | None:
         return self._skinport.price(name)
+
+    def inventory_url(self, link: str) -> str:
+        return browser_url(link)
+
+    def paste_inventory(self, link: str, text: str) -> None:
+        self._inventory.paste(link, text)
 
     def inventory(self, link: str, force: bool) -> tuple[list[Owned], str]:
         items, note = self._inventory.items(link, force)
