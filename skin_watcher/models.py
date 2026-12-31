@@ -34,6 +34,16 @@ class Deal:
     price: float
     market: float
     discount: float
+    trend: float = 0.0  # the usual price now against the last three months
+
+
+@dataclass(frozen=True)
+class Sold:
+    """Median prices of sales on Skinport."""
+    now: float
+    low: float  # the lowest of the week, month and quarter
+    month: float
+    quarter: float
 
 
 @dataclass(frozen=True)
@@ -61,12 +71,17 @@ class Owned:
     item: Item
     lis: float | None  # lowest price on LIS-SKINS
     sold: float | None  # usual sale on Skinport
+    month: float | None = None  # the same for the last 30 days
 
     @property
     def value(self) -> float | None:
         """Of all these items; a sale tells more than an asking price."""
         price = self.sold or self.lis
         return price * self.item.count if price else None
+
+    @property
+    def rise(self) -> float:
+        return self.sold / self.month - 1 if self.sold and self.month else 0.0
 
 
 @dataclass(frozen=True)

@@ -8,13 +8,14 @@ from PySide6.QtCore import QObject, QSize, QStringListModel, Qt, QTimer, QUrl, S
 from PySide6.QtGui import QColor, QDesktopServices, QPalette, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QScrollArea,
-    QSpinBox, QStackedWidget, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QCompleter, QDialog,
+    QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPushButton, QScrollArea, QSpinBox, QStackedWidget, QTabWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import autostart
-from .api import AuthError, market_url
+from .api import ApiError, AuthError, market_url
 from .checker import CheckResult, WatchResult, next_interval
 from .images import icon_url, image_url
 from .kinds import KINDS, kind_of
@@ -28,6 +29,9 @@ OFFERS_PER_SKIN = 5
 MAX_DEALS = 50
 ALERT_DEAL = 0.10
 DEFAULT_DROP = "5"
+DEFAULT_RISE = "15"
+MIN_RISEN_VALUE = 1  # dollars; cheaper items are not worth a message
+FALLING = -0.10
 DEFAULT_INTERVAL = "5"
 
 STYLE = """
@@ -142,7 +146,7 @@ def format_change(change: float) -> str:
     return f"{'−' if change < 0 else '+'}${abs(change):.2f}"
 
 
-def format_owned(owned: Owned, cost: float | None = None) -> str:
+def format_owned(owned: Owned, cost: float | None = None, fee: float = 0) -> str:
     if owned.value is None:
         return "цена неизвестна"
     prices = [f"Skinport ${owned.sold:.2f}"] if owned.sold else []
@@ -150,8 +154,10 @@ def format_owned(owned: Owned, cost: float | None = None) -> str:
         prices.append(f"LIS-SKINS от ${owned.lis:.2f}")
     if cost:
         paid = cost * owned.item.count
-        percent = (owned.value / paid - 1) * 100
-        prices.append(f"куплено по ${cost:.2f}, {format_change(owned.value - paid)} ({percent:+.0f}%)")
+        profit = owned.value * (1 - fee) - paid
+        prices.append(f"куплено по ${cost:.2f}, {format_change(profit)} ({profit / paid * 100:+.0f}%)")
+    if owned.rise >= 0.05:
+        prices.append(f"на {owned.rise * 100:.0f}% дороже обычной цены месяца")
     return f"${owned.value:.2f}: {', '.join(prices)}"
 
 
@@ -219,8 +225,10 @@ class WatchDialog(QDialog):
     """Conditions for a notification."""
 
     def __init__(self, watch: Watch, quote: Quote | None, market: float | None,
-                 parent=None):
+                 lows: list[tuple[date, float]] = (), parent=None):
+        """`lows` are the lowest LIS-SKINS prices of the recorded days, for any float."""
         super().__init__(parent)
+        self._lowest = min((price for _, price in lows), default=None)
         self._watch, self._quote, self._market = watch, quote, market
         self.setWindowTitle("Когда сообщить о скине")
         self.setMinimumWidth(480)
@@ -254,6 +262,10 @@ class WatchDialog(QDialog):
             now = f"Сейчас на LIS-SKINS от ${quote.price:.2f}"
             self.now = label(f"{now}, {compare(quote.price, market)}" if market else now, "muted")
             form.addRow(self.now)
+        if lows:
+            day, price = min(lows, key=lambda x: (x[1], -x[0].toordinal()))
+            form.addRow(label(f"Самая низкая цена с {lows[0][0]:%d.%m.%Y}: ${price:.2f} "
+                              f"({day:%d.%m})", "muted"))
         form.addRow("Цена не выше", self.max_price)
         form.addRow("", label("Больше этой суммы вы не готовы заплатить", "muted"))
         form.addRow("Скидка не меньше", self.discount)
@@ -269,14 +281,18 @@ class WatchDialog(QDialog):
         # Listings within a float limit have a market price of their own.
         known = self._market is not None and not self.use_float.isChecked()
         self.trigger.setVisible(known)
+        price = self.max_price.value()
         if known:
-            price = min(self.max_price.value(), self._market * (1 - self.discount.value() / 100))
+            price = min(price, self._market * (1 - self.discount.value() / 100))
             self.trigger.setText(f"Уведомление придёт при цене до ${price:.2f}")
         far = self._quote is not None and self.max_price.value() < self._quote.price / 2
-        self.warning.setVisible(far)
+        rare = self._lowest is not None and price < self._lowest
+        self.warning.setVisible(far or rare)
         if far:
             self.warning.setText(
                 f"Скин стоит от ${self._quote.price:.2f}, за такую цену лотов не найдётся")
+        elif rare:
+            self.warning.setText("Так дёшево за время наблюдений скин не стоил")
         self.adjustSize()
 
     def watch(self) -> Watch:
@@ -287,7 +303,7 @@ class WatchDialog(QDialog):
 
 class SettingsDialog(QDialog):
     def __init__(self, interval: int, has_token: bool, deals: bool, drop: int,
-                 telegram: bool, parent=None):
+                 rise: int, fee: int, telegram: bool, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Настройки")
         self.setMinimumWidth(600)
@@ -298,6 +314,8 @@ class SettingsDialog(QDialog):
         self.deals = QCheckBox("Сообщать о новых находках от 10%")
         self.deals.setChecked(deals)
         self.drop = QSpinBox(maximum=90, suffix="%", specialValueText="не сообщать", value=drop)
+        self.rise = QSpinBox(maximum=90, suffix="%", specialValueText="не сообщать", value=rise)
+        self.fee = QSpinBox(maximum=50, suffix="%", specialValueText="не учитывать", value=fee)
         self.autostart = QCheckBox("Запускать вместе с Windows")
         self.telegram = QCheckBox("Присылать уведомления в Telegram")
         self.telegram.setChecked(telegram)
@@ -315,6 +333,8 @@ class SettingsDialog(QDialog):
         form.addRow("Токен LIS-SKINS", self.token)
         form.addRow("Проверять каждые", self.interval)
         form.addRow("Сообщать о падении цены за неделю на", self.drop)
+        form.addRow("Сообщать о росте цены предметов инвентаря на", self.rise)
+        form.addRow("Комиссия при продаже", self.fee)
         form.addRow(self.deals)
         if autostart.available():
             self.autostart.setChecked(autostart.is_on())
@@ -324,10 +344,43 @@ class SettingsDialog(QDialog):
         form.addRow(buttons)
 
 
+class BrowserDialog(QDialog):
+    """Steam answers a browser even when it refuses the app."""
+
+    def __init__(self, open_page, paste, parent=None):
+        super().__init__(parent)
+        self._paste = paste
+        self.setWindowTitle("Инвентарь через браузер")
+        self.setMinimumWidth(480)
+        self.open = QPushButton("Открыть страницу Steam")
+        self.open.clicked.connect(open_page)
+        self.insert = QPushButton("Вставить", objectName="primary")
+        self.insert.clicked.connect(self._insert)
+        self.problem = label("", "warning")
+        self.problem.setWordWrap(True)
+        layout = QVBoxLayout(self)
+        layout.addWidget(label("1. Откройте страницу. Там будет много непонятного текста, "
+                               "так и должно быть."))
+        layout.addWidget(self.open, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(label("2. На этой странице нажмите Ctrl+A, затем Ctrl+C."))
+        layout.addWidget(label("3. Вернитесь сюда и нажмите «Вставить»."))
+        layout.addWidget(self.insert, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.problem)
+
+    def _insert(self) -> None:
+        try:
+            self._paste(QApplication.clipboard().text())
+        except ApiError as error:
+            self.problem.setText(str(error))
+        else:
+            self.accept()
+
+
 class MainWindow(QMainWindow):
     notify = Signal(list)  # new offers of one check
     deals_found = Signal(list)
     dropped = Signal(list)
+    risen = Signal(list)  # inventory items
     stopped = Signal(str)  # checks stopped until the user acts
 
     def __init__(self, store, services, run=run_in_background):
@@ -349,6 +402,7 @@ class MainWindow(QMainWindow):
         self._sold: float | None = None  # on Skinport
         self._deals: list[Deal] = []
         self._owned: list[Owned] = []
+        self._owned_problem = ""  # why the items are not fresh
         self._update_day: date | None = None
         self._images = ImageLoader(self)
         self._base = self._interval = self._base_interval()
@@ -508,8 +562,11 @@ class MainWindow(QMainWindow):
         show = QPushButton("Показать")
         show.clicked.connect(self._profile_entered)
         row = QHBoxLayout()
+        browser = QPushButton("Через браузер")
+        browser.clicked.connect(self._open_browser_dialog)
         row.addWidget(self.profile, 1)
         row.addWidget(show)
+        row.addWidget(browser)
         self._worth = label("", "price")
         self._worth_note = label("Инвентарь должен быть открыт для всех в настройках "
                                  "приватности Steam", "muted")
@@ -523,13 +580,22 @@ class MainWindow(QMainWindow):
         layout.addLayout(row)
         layout.addWidget(self._worth)
         layout.addWidget(self._worth_note)
-        layout.addWidget(self.owned, 1)
+        self.worth_chart = PriceChart("стоимость инвентаря")
+        self._owned_views = QStackedWidget()
+        self._owned_views.addWidget(self.owned)
+        self._owned_views.addWidget(self.worth_chart)
+        layout.addWidget(self._owned_views, 1)
         self._cost = QPushButton("Указать цену покупки")
         self._cost.clicked.connect(self._ask_cost)
         self._cost.setEnabled(False)
         self.owned.itemSelectionChanged.connect(
             lambda: self._cost.setEnabled(bool(self.owned.selectedItems())))
-        layout.addWidget(self._cost, 0, Qt.AlignmentFlag.AlignLeft)
+        buttons = QHBoxLayout()
+        for button in self._switch({"Предметы": 0, "Стоимость по дням": 1}, 0, self._show_owned_view):
+            buttons.addWidget(button)
+        buttons.addStretch()
+        buttons.addWidget(self._cost)
+        layout.addLayout(buttons)
         self._worth.hide()
         return page
 
@@ -697,10 +763,14 @@ class MainWindow(QMainWindow):
 
     def _follow(self) -> None:
         price = self._quote.price if self._quote else 10
-        dialog = WatchDialog(Watch(None, self._skin, price), self._quote, self._market(), self)
+        dialog = WatchDialog(Watch(None, self._skin, price), self._quote, self._market(),
+                             self._lows(self._skin), self)
         if dialog.exec():
             self._found = False
             self.save_watch(dialog.watch())
+
+    def _lows(self, name: str) -> list[tuple[date, float]]:
+        return self._store.market_lows(name, date.min)
 
     def _look_for_update(self) -> None:
         """Once a day."""
@@ -769,7 +839,9 @@ class MainWindow(QMainWindow):
         self.deals.clear()
         for deal in found[:MAX_DEALS]:
             item = QListWidgetItem(f"{deal.name}\n${deal.price:.2f} вместо обычных ${deal.market:.2f}: дешевле "
-                                   f"на ${deal.market - deal.price:.2f} ({deal.discount * 100:.0f}%)")
+                                   f"на ${deal.market - deal.price:.2f} ({deal.discount * 100:.0f}%)"
+                                   + (f"\nДешевеет: за 3 месяца {deal.trend * 100:.0f}%"
+                                      .replace("-", "−") if deal.trend <= FALLING else ""))
             item.setData(Qt.ItemDataRole.UserRole, deal.name)
             self.deals.addItem(item)
         self.deals.verticalScrollBar().setValue(scrolled)
@@ -777,17 +849,41 @@ class MainWindow(QMainWindow):
     # Inventory
 
     def _profile_entered(self) -> None:
+        link = self._use_profile()
+        if link:
+            self._worth_note.setText("Загружаю инвентарь…")
+        self._load_inventory(force=True)
+
+    def _open_browser_dialog(self) -> None:
+        link = self._use_profile()
+        if not link:
+            self._worth_note.setText("Сначала вставьте ссылку на свой профиль Steam")
+            return
+        dialog = BrowserDialog(self.open_inventory_page, self.paste_inventory, self)
+        dialog.exec()
+
+    def open_inventory_page(self) -> None:
+        link = self._store.get("steam_profile", "")
+        self._run(lambda: self._services.inventory_url(link),
+                  lambda url: QDesktopServices.openUrl(QUrl(url)),
+                  lambda error: self._worth_note.setText(str(error)))
+
+    def paste_inventory(self, text: str) -> None:
+        self._services.paste_inventory(self._store.get("steam_profile", ""), text)
+        self._load_inventory()
+
+    def _use_profile(self) -> str:
         link = self.profile.text().strip()
         if link != self._store.get("steam_profile", ""):
             self._store.set("steam_profile", link)
             self._store.forget_worth()
+            self._owned = []
+            self.worth_chart.show_prices([], [], None, date.today())
             self._worth.hide()
             self.owned.clear()
-        if link:
-            self._worth_note.setText("Загружаю инвентарь…")
-        self._load_inventory()
+        return link
 
-    def _load_inventory(self) -> None:
+    def _load_inventory(self, force: bool = False) -> None:
         link = self._store.get("steam_profile", "")
         if not link:
             return
@@ -795,8 +891,31 @@ class MainWindow(QMainWindow):
         def of_this_profile(action):
             return lambda value: (link == self._store.get("steam_profile", "")) and action(value)
 
-        self._run(lambda: self._services.inventory(link), of_this_profile(self._show_inventory),
-                  of_this_profile(lambda error: self._worth_note.setText(str(error))))
+        def loaded(answer):
+            self._owned, self._owned_problem = answer
+            self._store.record_worth(date.today(), sum(o.value or 0 for o in self._owned))
+            self._show_inventory()
+            self._announce_rises()
+
+        self._run(lambda: self._services.inventory(link, force),
+                  of_this_profile(loaded), of_this_profile(lambda error: self._worth_note.setText(str(error))))
+
+    def _show_owned_view(self, index: int) -> None:
+        self._owned_views.setCurrentIndex(index)
+        self._cost.setVisible(index == 0)
+
+    def _announce_rises(self) -> None:
+        percent = int(self._store.get("rise_percent", DEFAULT_RISE))
+        if not percent:
+            return
+        risen = [o for o in self._owned
+                 if o.rise >= percent / 100 - 1e-9 and o.value >= MIN_RISEN_VALUE]
+        # Alerts repeat when a price falls further; the inverse price makes it "rises further".
+        claims = self._store.claim_alerts(
+            date.today(), [(f"rise:{o.item.name}", 1 / o.sold) for o in risen])
+        fresh = [o for o, new in zip(risen, claims) if new]
+        if fresh:
+            self.risen.emit(sorted(fresh, key=lambda o: -o.rise * o.value))
 
     def _ask_cost(self) -> None:
         name = self.owned.selectedItems()[0].data(Qt.ItemDataRole.UserRole)
@@ -814,13 +933,13 @@ class MainWindow(QMainWindow):
 
     def save_cost(self, name: str, price: float) -> None:
         self._store.set_cost(name, price)
-        self._show_inventory(self._owned)
+        self._show_inventory()
 
-    def _show_inventory(self, owned: list[Owned]) -> None:
-        self._owned, costs = owned, self._store.costs()
+    def _show_inventory(self) -> None:
+        owned, costs = self._owned, self._store.costs()
         total = sum(o.value or 0 for o in owned)
         today = date.today()
-        self._store.record_worth(today, total)
+        fee = int(self._store.get("sale_fee", "0")) / 100
         self._worth.setText(f"≈ ${total:.2f}")
         self._worth.show()
         notes = [f"Предметов: {sum(o.item.count for o in owned)}"]
@@ -831,18 +950,24 @@ class MainWindow(QMainWindow):
             before = [value for day, value in history if day == today - timedelta(days=days)]
             if before:
                 notes.append(f"{text} {format_change(total - before[0])}")
-        note = ", ".join(notes) + ". Комиссия при продаже не учтена"
+        note = ", ".join(notes) + (
+            f". На руки после комиссии {fee * 100:.0f}%: ${total * (1 - fee):.2f}" if fee
+            else ". Комиссия при продаже не учтена")
         bought = [o for o in owned if o.value is not None and o.item.name in costs]
         if bought:
-            profit = sum(o.value - costs[o.item.name] * o.item.count for o in bought)
+            profit = sum(o.value * (1 - fee) - costs[o.item.name] * o.item.count for o in bought)
             note += f". С учётом цен покупки: {format_change(profit)}"
+        if self._owned_problem:
+            note += f"\n{self._owned_problem}"
         self._worth_note.setText(note)
+
+        self.worth_chart.show_prices([], history, None, today)
 
         scrolled = self.owned.verticalScrollBar().value()
         self.owned.clear()
         for one in sorted(owned, key=lambda o: -(o.value or 0)):
             count = f" ×{one.item.count}" if one.item.count > 1 else ""
-            row = QListWidgetItem(f"{one.item.name}{count}\n{format_owned(one, costs.get(one.item.name))}")
+            row = QListWidgetItem(f"{one.item.name}{count}\n{format_owned(one, costs.get(one.item.name), fee)}")
             row.setData(Qt.ItemDataRole.UserRole, one.item.name)
             self.owned.addItem(row)
             if one.item.icon:
@@ -984,7 +1109,8 @@ class MainWindow(QMainWindow):
     def _edit_selected(self) -> None:
         watch = self._selected()
         if watch:
-            dialog = WatchDialog(watch, self._quote, self._market(), self)
+            dialog = WatchDialog(watch, self._quote, self._market(),
+                                 self._lows(watch.name), self)
             if dialog.exec():
                 self.save_watch(dialog.watch())
 
@@ -1144,11 +1270,17 @@ class MainWindow(QMainWindow):
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self._base_interval() // 60, self._services.has_token(),
                                 self._deal_alerts(), self._drop_percent(),
+                                int(self._store.get("rise_percent", DEFAULT_RISE)),
+                                int(self._store.get("sale_fee", "0")),
                                 self._services.telegram.has_token, self)
         if not dialog.exec():
             return
         self._store.set("deal_alerts", str(int(dialog.deals.isChecked())))
         self._store.set("drop_percent", str(dialog.drop.value()))
+        self._store.set("rise_percent", str(dialog.rise.value()))
+        self._store.set("sale_fee", str(dialog.fee.value()))
+        if self._owned:
+            self._show_inventory()
         if autostart.available():
             autostart.turn(dialog.autostart.isChecked())
         if dialog.interval.value() * 60 != self._base:

@@ -1,9 +1,12 @@
+import json
+
 import pytest
 
 from skin_watcher import api
 from skin_watcher.api import ApiError
-from skin_watcher.inventory import Inventory, steam_id
+from skin_watcher.inventory import Inventory, browser_url, steam_id
 from skin_watcher.models import Item
+from skin_watcher.storage import Store
 
 ID = "76561198000000001"
 
@@ -66,40 +69,104 @@ def test_wrong_links(steam):
             steam_id(link)
 
 
-def test_items_are_counted_across_pages_without_medals(steam):
+@pytest.fixture
+def store(tmp_path):
+    return Store(tmp_path / "test.db")
+
+
+CASE = {"assets": [asset("1")], "descriptions": [kind("1", "Case")]}
+
+
+def test_items_are_counted_across_pages_without_medals(steam, store):
     steam.replies = [
         Response({"assets": [asset("1"), asset("1"), asset("2")], "more_items": 1,
                   "last_assetid": "77", "descriptions": [kind("1", "Case"), kind("2", "Medal", 0)]}),
         Response({"assets": [asset("3", "2")], "descriptions": [kind("3", "Case")]})]
-    assert Inventory().items(ID) == [Item("Case", 4, "pic3")]
+    assert Inventory(store).items(ID) == ([Item("Case", 4, "pic3")], "")
     assert steam.calls[1][1]["start_assetid"] == "77"
 
 
-def test_empty_inventory(steam):
+def test_empty_inventory(steam, store):
     steam.replies = [Response({"total_inventory_count": 0, "success": 1})]
-    assert Inventory().items(ID) == []
+    assert Inventory(store).items(ID) == ([], "")
 
 
-def test_closed_inventory_and_strange_answer(steam):
-    steam.replies = [Response(status=403), Response(None)]
-    with pytest.raises(ApiError, match="закрыт"):
-        Inventory().items(ID)
+def test_closed_inventory_is_tried_again_on_a_click(steam, store):
+    inventory = Inventory(store)
+    steam.replies = [Response(status=403), Response(None), Response(CASE)]
+    for _ in range(2):  # only the first one asks Steam
+        with pytest.raises(ApiError, match="закрыт"):
+            inventory.items(ID)
     with pytest.raises(ApiError, match="непонятный"):
-        Inventory().items(ID)
+        inventory.items(ID, force=True)
+    assert len(inventory.items(ID, force=True)[0]) == 1
 
 
-def test_steam_is_not_asked_often(steam):
-    now = [1000.0]
-    inventory = Inventory(clock=lambda: now[0])
+def test_items_survive_a_restart_and_a_refusal(steam, store):
+    now = [1_800_000_000.0]
+    clock = lambda: now[0]
+    steam.replies = [Response(CASE)]
+    Inventory(store, clock).items(ID)
+    assert Inventory(store, clock).items(ID) == ([Item("Case", 1, "pic1")], "")
+    assert len(steam.calls) == 1
+    now[0] += 6 * 3600
     steam.replies = [Response(status=429)]
-    for _ in range(3):
+    for force in (False, True, False):  # even clicks and restarts wait after a refusal
+        items, note = Inventory(store, clock).items(ID, force)
+        assert len(items) == 1
+        assert "ограничил" in note and "Показаны предметы от" in note
+    assert len(steam.calls) == 2
+    now[0] += 1801
+    steam.replies = [Response(CASE)]
+    assert Inventory(store, clock).items(ID)[1] == ""
+
+
+def test_refusal_without_known_items(steam, store):
+    steam.replies = [Response(CASE), Response(status=429)]
+    inventory = Inventory(store)
+    inventory.items(ID)
+    with pytest.raises(ApiError, match="повторит сама после"):
+        inventory.items("76561198000000002")
+
+
+def test_waits_longer_after_every_refusal(steam, store):
+    now = [1_800_000_000.0]
+    inventory = Inventory(store, lambda: now[0])
+    waits = []
+    for _ in range(7):
+        steam.replies = [Response(status=429)]
         with pytest.raises(ApiError):
             inventory.items(ID)
-    now[0] += 601
-    steam.replies = [Response({"assets": [asset("1")], "descriptions": [kind("1", "Case")]})]
-    for _ in range(3):
-        assert len(inventory.items(ID)) == 1
-    now[0] += 1801
+        waits.append((float(store.get("steam_quiet_until", "0")) - now[0]) / 3600)
+        now[0] += waits[-1] * 3600
+    assert waits == [0.5, 1, 2, 4, 8, 12, 12]
+    steam.replies = [Response(CASE), Response(status=429)]
+    inventory.items(ID)
+    inventory.items(ID, force=True)
+    assert float(store.get("steam_quiet_until", "0")) - now[0] == 1800
+
+
+def test_items_copied_from_the_browser(steam, store):
     steam.replies = [Response(status=429)]
-    assert len(inventory.items(ID)) == 1  # the last known items
-    assert len(steam.calls) == 3
+    inventory = Inventory(store)
+    with pytest.raises(ApiError):
+        inventory.items(ID)
+    inventory.paste(ID, "Автоформатировать\n" + json.dumps(CASE) + "\n")
+    for known in (inventory, Inventory(store)):
+        assert known.items(ID) == ([Item("Case", 1, "pic1")], "")
+    assert "ограничил" in inventory.items(ID, force=True)[1]
+    assert len(steam.calls) == 1
+
+
+@pytest.mark.parametrize("text", ["", "null", "hello", "{}", '{"success": 1}', "{broken}"])
+def test_wrong_copied_text_does_not_replace_the_items(steam, store, text):
+    inventory = Inventory(store)
+    inventory.paste(ID, json.dumps(CASE))
+    with pytest.raises(ApiError, match="не инвентарь"):
+        inventory.paste(ID, text)
+    assert len(inventory.items(ID)[0]) == 1
+
+
+def test_page_for_the_browser(steam):
+    assert browser_url(ID) == (
+        f"https://steamcommunity.com/inventory/{ID}/730/2?l=english&count=2000")

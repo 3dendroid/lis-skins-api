@@ -29,7 +29,7 @@ def nice_step(span: float, lines: int = 4) -> float:
 def without_odd_sales(sales: list[Sale]) -> list[Sale]:
     """Drops one or two sales a day at a price far from the days around, like $0.03 for a knife."""
     def odd(i: int) -> bool:
-        if sales[i].count > 2 or not 3 <= i < len(sales) - 3:
+        if sales[i].count > 2 or len(sales) < 7:
             return False
         usual = median(s.price for s in sales[max(0, i - 7):i + 8])
         return not usual / ODD <= sales[i].price <= usual * ODD
@@ -52,8 +52,10 @@ def by_week(sales: list[Sale], lows: list[tuple[date, float]]
 
 
 class PriceChart(QWidget):
-    def __init__(self):
+    def __init__(self, only: str = ""):
+        """`only` names the single line of a chart that is not about skin prices."""
         super().__init__()
+        self._only = only
         self.sales: list[Sale] = []
         self.lows: list[tuple[date, float]] = []
         self.max_price: float | None = None
@@ -90,7 +92,7 @@ class PriceChart(QWidget):
 
     def tooltip(self, day: date) -> list[str]:
         lines = [f"Steam ${s.price:.2f}, продаж: {s.count}" for s in self.sales if s.day == day]
-        lines += [f"LIS-SKINS от ${price:.2f}" for d, price in self.lows if d == day]
+        lines += [f"{self._only or 'LIS-SKINS от'} ${price:.2f}" for d, price in self.lows if d == day]
         title = f"{day:%d.%m.%Y}"
         return [f"неделя с {title}" if self._weekly else title, *lines] if lines else []
 
@@ -106,7 +108,7 @@ class PriceChart(QWidget):
         shown = self.max_price is not None and low / 1.5 <= self.max_price <= high * 1.5
         if shown:
             low, high = min(low, self.max_price), max(high, self.max_price)
-        margin = (high - low) * 0.08 or high * 0.05
+        margin = (high - low) * 0.08 or high * 0.05 or 1
         return max(0.0, low - margin), high + margin, shown
 
     def _x(self, day: date) -> float:
@@ -120,7 +122,7 @@ class PriceChart(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if not self.sales and not self.lows:
             painter.setPen(MUTED)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Цен пока нет")
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Данных пока нет")
             return
         plot = self._plot()
         low, high, limit_shown = self._range()
@@ -145,6 +147,8 @@ class PriceChart(QWidget):
         x = self._plot().left()
         entries = [(STEAM, Qt.PenStyle.SolidLine, "продажи в Steam"),
                    (LIS, Qt.PenStyle.SolidLine, "минимум на LIS-SKINS")]
+        if self._only:
+            entries = [(LIS, Qt.PenStyle.SolidLine, self._only)]
         if self.max_price is not None:
             limit = f"ваш максимум ${self.max_price:.2f}"
             if not limit_shown:

@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 from skin_watcher import autostart
 from skin_watcher.api import ApiError, LisSkins, PriceList, Skinport, market_url
 from skin_watcher.checker import Checker, CheckResult
-from skin_watcher.inventory import Inventory
+from skin_watcher.inventory import Inventory, browser_url
 from skin_watcher.models import Deal, Drop, Listing, Offer, Owned, Quote, Sale
 from skin_watcher.scoring import find_deals
 from skin_watcher.steam import Steam
@@ -49,7 +49,7 @@ class Services:
         self._skinport = Skinport()
         self._prices = PriceList()
         self._steam = Steam(store)
-        self._inventory = Inventory()
+        self._inventory = Inventory(store)
         self.telegram = Telegram(self._env)
         values = dotenv_values(self._env) if self._env.exists() else {}
         self.token = values.get(TOKEN_KEY) or ""
@@ -90,16 +90,25 @@ class Services:
                 if name.startswith("★") or name.endswith(WEARS)}
 
     def deals(self) -> list[Deal]:
-        return find_deals(self._skin_quotes(), self._skinport.low_price)
+        return find_deals(self._skin_quotes(), self._skinport.sold)
 
     def sold_price(self, name: str) -> float | None:
         return self._skinport.price(name)
 
-    def inventory(self, link: str) -> list[Owned]:
-        items = self._inventory.items(link)
+    def inventory_url(self, link: str) -> str:
+        return browser_url(link)
+
+    def paste_inventory(self, link: str, text: str) -> None:
+        self._inventory.paste(link, text)
+
+    def inventory(self, link: str, force: bool) -> tuple[list[Owned], str]:
+        items, note = self._inventory.items(link, force)
         quotes = self._prices.quotes()
-        return [Owned(item, quotes[item.name].price if item.name in quotes else None,
-                      self._skinport.price(item.name)) for item in items]
+        owned = []
+        for item in items:
+            quote, sold = quotes.get(item.name), self._skinport.sold(item.name)
+            owned.append(Owned(item, quote and quote.price, sold and sold.now, sold and sold.month))
+        return owned, note
 
     def listings(self, name: str) -> list[Listing]:
         return LisSkins(self.token).search(name, None)
@@ -148,6 +157,14 @@ def drops_message(drops: list[Drop]) -> tuple[str, str]:
     return top.name, body
 
 
+def rises_message(risen: list[Owned]) -> tuple[str, str]:
+    top = risen[0]
+    body = f"Можно продавать: ${top.sold:.2f}, на {top.rise * 100:.0f}% дороже обычной цены месяца"
+    if len(risen) > 1:
+        body += f"\nВсего подорожало предметов: {len(risen)}"
+    return top.item.name, body
+
+
 def icon() -> QIcon:
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -187,6 +204,9 @@ class Tray(QSystemTrayIcon):
 
     def announce_drops(self, drops: list[Drop]) -> None:
         self._announce(*drops_message(drops))
+
+    def announce_rises(self, risen: list[Owned]) -> None:
+        self._announce(*rises_message(risen))
 
     def _announce(self, name: str, body: str) -> None:
         self._last = name
@@ -244,6 +264,7 @@ def main() -> int:
     window.notify.connect(tray.announce)
     window.deals_found.connect(tray.announce_deals)
     window.dropped.connect(tray.announce_drops)
+    window.risen.connect(tray.announce_rises)
     window.stopped.connect(tray.announce_stop)
     tray.show()
     if autostart.available() and autostart.is_on():

@@ -59,13 +59,15 @@ def find_offers(watch: Watch, listings: list[Listing],
     return _ordered(offers)
 
 
-def find_deals(quotes: dict[str, Quote], market_price) -> list[Deal]:
-    """Skins cheaper than `market_price(name)`, the biggest discount first."""
+def find_deals(quotes: dict[str, Quote], sold) -> list[Deal]:
+    """Skins cheaper than their usual `sold(name)`, the biggest discount first."""
     deals = []
     for name, quote in quotes.items():
-        market = market_price(name)
-        if market and 1 - quote.price / market >= MIN_DEAL - EPS:
-            deals.append(Deal(name, quote.price, market, 1 - quote.price / market))
+        usual = sold(name)
+        # The careful estimate: a price that rose lately does not count.
+        if usual and 1 - quote.price / usual.low >= MIN_DEAL - EPS:
+            deals.append(Deal(name, quote.price, usual.low, 1 - quote.price / usual.low,
+                              usual.now / usual.quarter - 1 if usual.quarter else 0.0))
     return sorted(deals, key=lambda d: -d.discount)
 
 

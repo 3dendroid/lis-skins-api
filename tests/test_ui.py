@@ -13,7 +13,7 @@ from skin_watcher.checker import CheckResult, WatchResult
 from skin_watcher.models import Deal, Drop, Item, Listing, Offer, Owned, Quote, Reference, Sale, Watch
 from skin_watcher.price_chart import PriceChart
 from skin_watcher.storage import Store
-from skin_watcher.ui import MainWindow, SettingsDialog, WatchDialog, run_in_background
+from skin_watcher.ui import BrowserDialog, MainWindow, SettingsDialog, WatchDialog, run_in_background
 
 NAME = "AK-47 | Redline (Field-Tested)"
 OTHER = "AK-47 | Fire Serpent (Minimal Wear)"
@@ -43,7 +43,7 @@ class FakeServices:
         self.steam_error = self.quote_error = None
         self.quotes = {OTHER: Quote(980.2, 130)}
         self.sold, self.found, self.owned = {}, [], []
-        self.lots, self.update = [], None
+        self.lots, self.update, self.owned_note = [], None, ""
         self.telegram = FakeTelegram()
 
     def listings(self, name):
@@ -54,10 +54,18 @@ class FakeServices:
     def newer_version(self):
         return self.update
 
-    def inventory(self, link):
+    def inventory(self, link, force):
         if isinstance(self.owned, Exception):
             raise self.owned
-        return self.owned
+        return self.owned, self.owned_note
+
+    def inventory_url(self, link):
+        return f"https://steam/{link}"
+
+    def paste_inventory(self, link, text):
+        if text != "good":
+            raise ApiError("не инвентарь")
+        self.owned = [Owned(Item("Case", 1, ""), 1, 1)]
 
     def sold_price(self, name):
         return self.sold.get(name)
@@ -700,14 +708,16 @@ def test_lonely_odd_sales_are_left_out_of_the_chart(app):
     sales = [Sale(today - timedelta(days=i), 1200, 5) for i in range(20, -1, -1)]
     sales[10] = replace(sales[10], price=0.03, count=1)
     sales[12] = replace(sales[12], price=600, count=30)
+    sales[20] = replace(sales[20], price=170, count=1)  # the latest day as well
     chart = PriceChart()
     chart.show_prices(sales, [], None, today)
-    assert chart.sales == sales[:10] + sales[11:]
+    assert chart.sales == sales[:10] + sales[11:20]
 
 
 def test_settings_dialog(app):
-    dialog = SettingsDialog(5, True, False, 0, False)
+    dialog = SettingsDialog(5, True, False, 0, 15, 0, False)
     assert dialog.drop.text() == "не сообщать"
+    assert (dialog.rise.text(), dialog.fee.text()) == ("15%", "не учитывать")
     assert not dialog.deals.isChecked()
     assert not dialog.bot.isEnabled()
     dialog.telegram.setChecked(True)
@@ -873,3 +883,118 @@ def test_telegram_settings(setup):
     assert services.telegram.calls == ["1:a"] and runner.jobs == []
     window.apply_telegram(False, "")
     assert services.telegram.calls == ["1:a", "off"]
+
+
+def test_old_items_are_shown_with_the_reason(setup):
+    window, store, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    store.set("steam_profile", "gabe")
+    services.owned, services.owned_note = [Owned(Item("Case", 1, ""), 1, 1)], "Steam ограничил"
+    window._load_inventory()
+    runner.finish()
+    assert window.owned.count() == 1
+    assert "Steam ограничил" in text(window)
+
+
+def test_dialog_tells_how_low_the_price_has_been(app):
+    lows = [(date(2026, 12, 24), 24.4), (date(2026, 12, 26), 23.9), (date(2026, 12, 30), 26.3)]
+    dialog = WatchDialog(Watch(None, NAME, 25, None, 0.01), Quote(26.3, 5), 25.5, lows)
+    assert any(x.text() == "Самая низкая цена с 24.12.2026: $23.90 (26.12)"
+               for x in dialog.findChildren(QLabel))
+    assert not dialog.warning.isVisibleTo(dialog)
+    dialog.max_price.setValue(20)
+    assert "скин не стоил" in dialog.warning.text() and dialog.warning.isVisibleTo(dialog)
+    dialog.max_price.setValue(25)
+    dialog.discount.setValue(10)  # 22.95 is also below everything seen
+    assert dialog.warning.isVisibleTo(dialog)
+    dialog.max_price.setValue(5)
+    assert "лотов не найдётся" in dialog.warning.text()
+
+
+def test_falling_deals_are_marked(setup):
+    window, _, services, runner, _ = setup
+    services.found = [Deal(OTHER, 80, 100, 0.2, -0.18), Deal(NAME, 85, 100, 0.15, -0.05)]
+    window._load_deals()
+    runner.finish()
+    rows = {window.deals.item(i).text() for i in range(2)}
+    assert sum("Дешевеет: за 3 месяца −18%" in x for x in rows) == 1
+    assert sum("Дешевеет" in x for x in rows) == 1
+
+
+def load_inventory(window, services, runner, owned):
+    services.owned = owned
+    window._load_inventory()
+    runner.finish()
+
+
+def test_message_when_an_item_got_expensive(setup):
+    window, store, services, runner, _ = setup
+    found = []
+    window.risen.connect(lambda items: found.append([o.item.name for o in items]))
+    store.set("steam_profile", "gabe")
+    def case(sold):
+        return Owned(Item("Case", 2, ""), None, sold, 10)
+    cheap = Owned(Item("Cheap", 1, ""), None, 0.5, 0.1)
+    load_inventory(window, services, runner, [case(11), cheap])
+    assert found == []
+    for price in (12, 12.1, 13):  # a small further rise is not news
+        load_inventory(window, services, runner, [case(price), cheap])
+    assert found == [["Case"], ["Case"]]
+    store.set("rise_percent", "0")
+    load_inventory(window, services, runner, [case(30)])
+    assert len(found) == 2
+
+
+def test_fee_is_subtracted(setup):
+    window, store, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    store.set("steam_profile", "gabe")
+    store.set("sale_fee", "10")
+    store.set_cost("Case", 4)
+    load_inventory(window, services, runner, [Owned(Item("Case", 2, ""), None, 5)])
+    assert "≈ $10.00" in text(window)
+    assert "На руки после комиссии 10%: $9.00" in text(window)
+    assert "С учётом цен покупки: +$1.00" in text(window)
+    assert "+$1.00 (+12%)" in window.owned.item(0).text()
+
+
+def test_worth_by_day(setup):
+    window, store, services, runner, _ = setup
+    window.tabs.setCurrentIndex(2)
+    store.set("steam_profile", "gabe")
+    store.record_worth(date.today() - timedelta(days=1), 90)
+    load_inventory(window, services, runner, [Owned(Item("Case", 1, ""), None, 100)])
+    view_button(window, "Стоимость по дням").click()
+    assert window._owned_views.currentWidget() is window.worth_chart
+    assert window.worth_chart.lows == [(date.today() - timedelta(days=1), 90), (date.today(), 100)]
+    assert window.worth_chart.tooltip(date.today())[1] == "стоимость инвентаря $100.00"
+    window.profile.setText("other")
+    window.profile.returnPressed.emit()
+    assert window.worth_chart.lows == []
+
+
+def test_chart_of_an_empty_inventory(app):
+    chart = PriceChart("стоимость")
+    chart.resize(400, 200)
+    chart.show_prices([], [(date.today(), 0)], None, date.today())
+    low, high, _ = chart._range()
+    assert high > low
+    chart.grab()
+
+
+def test_inventory_through_the_browser(setup, monkeypatch):
+    window, store, _, runner, _ = setup
+    opened = []
+    monkeypatch.setattr(ui.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+    store.set("steam_profile", "gabe")
+    dialog = BrowserDialog(window.open_inventory_page, window.paste_inventory, window)
+    dialog.open.click()
+    runner.finish()
+    assert opened == ["https://steam/gabe"]
+    QApplication.clipboard().setText("bad")
+    dialog.insert.click()
+    assert dialog.problem.text() == "не инвентарь" and not dialog.result()
+    QApplication.clipboard().setText("good")
+    dialog.insert.click()
+    runner.finish()
+    assert dialog.result() and window.owned.count() == 1
